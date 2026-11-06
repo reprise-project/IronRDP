@@ -6167,6 +6167,7 @@ impl RdpServer {
                         "display error reason",
                     )
                     .await;
+                    send_disconnect_ultimatum(writer).await;
                 }
                 return Err(error);
             }
