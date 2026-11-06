@@ -9934,13 +9934,14 @@ fn handler_server(
     handler: Box<dyn server::ConnectionHandler>,
     policy: server::ConnectionPolicy,
 ) -> (RdpServer, UnboundedSender<DisplayUpdate>) {
-    handler_server_with_desktop_limit(handler, policy, None)
+    handler_server_with_desktop_limit(handler, policy, None, false)
 }
 
 fn handler_server_with_desktop_limit(
     handler: Box<dyn server::ConnectionHandler>,
     policy: server::ConnectionPolicy,
     desktop_limit: Option<DesktopSize>,
+    honor_monitor_layout: bool,
 ) -> (RdpServer, UnboundedSender<DisplayUpdate>) {
     let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
     let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
@@ -9959,6 +9960,7 @@ fn handler_server_with_desktop_limit(
         .with_connection_handler(Some(handler))
         .with_connection_policy(policy)
         .with_honor_client_desktop_size(desktop_limit)
+        .with_honor_client_monitor_layout(honor_monitor_layout)
         .build();
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
@@ -10094,6 +10096,7 @@ async fn client_session_config_reported(desktop_limit: Option<DesktopSize>) -> V
         Box::new(SessionConfigRecorder(Arc::clone(&seen))),
         server::ConnectionPolicy::Queue,
         desktop_limit,
+        false,
     );
     let ev = server.event_sender().clone();
 
@@ -10185,6 +10188,84 @@ async fn client_session_config_reports_honored_desktop_size(
         panic!("missing session configuration callback");
     };
     assert_eq!(config.desktop_size, Some((expected_width, expected_height)));
+}
+
+/// Offers the bounding box of two or more client monitors.
+struct MonitorBox;
+
+impl server::ConnectionHandler for MonitorBox {
+    fn choose_desktop_size(&mut self, client_monitors: &[gcc::Monitor], desktop_size: DesktopSize) -> DesktopSize {
+        if client_monitors.len() < 2 {
+            return desktop_size;
+        }
+        let span = |start: fn(&gcc::Monitor) -> i32, end: fn(&gcc::Monitor) -> i32| {
+            let first = client_monitors.iter().map(start).min().unwrap_or_default();
+            let last = client_monitors.iter().map(end).max().unwrap_or_default();
+            u16::try_from(last - first + 1).unwrap()
+        };
+        DesktopSize {
+            width: span(|m| m.left, |m| m.right),
+            height: span(|m| m.top, |m| m.bottom),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_client_with_two_monitors_is_offered_the_size_chosen_for_them() {
+    let monitors = vec![
+        gcc::Monitor {
+            left: 0,
+            top: 0,
+            right: 1279,
+            bottom: 719,
+            flags: gcc::MonitorFlags::PRIMARY,
+        },
+        gcc::Monitor {
+            left: 1280,
+            top: 0,
+            right: 2559,
+            bottom: 719,
+            flags: gcc::MonitorFlags::empty(),
+        },
+    ];
+    let (mut server, _display_tx) =
+        handler_server_with_desktop_limit(Box::new(MonitorBox), server::ConnectionPolicy::Queue, None, true);
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(async {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+            let server_addr = local_addr_of(&ev).await;
+            let (_client, result) = connect_client(server_addr, |client_addr| {
+                let mut config = default_client_config();
+                config.desktop_size = DesktopSize {
+                    width: 2560,
+                    height: 720,
+                };
+                config.monitor_layout = Some(gcc::ClientMonitorData {
+                    monitors: monitors.clone(),
+                });
+                connector::ClientConnector::new(config, client_addr)
+            })
+            .await;
+            server_task.abort();
+            result
+        })
+        .await;
+
+    // oracle: mutant the size the connection handler chose not reaching the Demand Active PDU, which offers 1024x768
+    assert_eq!(
+        result.desktop_size,
+        DesktopSize {
+            width: 2560,
+            height: 720
+        }
+    );
+    // oracle: reference neutrinolabs/xrdp@5e7deccfe10770d3bef867f819d7a66434faf074:libxrdp/xrdp_caps.c (xrdp_caps_send_monitorlayout lists the client's monitor definitions as received)
+    assert_eq!(result.monitor_layout.map(|layout| layout.monitors), Some(monitors));
 }
 
 fn assert_handler_cause(error: connector::ConnectorError) {
