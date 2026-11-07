@@ -6,9 +6,9 @@ use std::io;
 use std::rc::Rc;
 
 use ironrdp_acceptor::{
-    Acceptor, AcceptorResult, ChannelConnectionSequence, ConnectionSetupHandler, FinalizationSequence,
-    MultitransportSecurityRng, ReceivedCredentials, accept_begin, accept_credssp_with, accept_finalize,
-    accept_finalize_with,
+    Acceptor, AcceptorResult, ChannelConnectionSequence, ConnectionSetupHandler, CredsspAuthIdentity,
+    FinalizationSequence, MultitransportSecurityRng, ReceivedCredentials, accept_begin, accept_credssp_with,
+    accept_finalize, accept_finalize_with,
 };
 use ironrdp_async::bytes::BytesMut;
 use ironrdp_async::{Framed, FramedRead, FramedWrite, NetworkClient, StreamWrapper};
@@ -16,7 +16,7 @@ use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp_connector::sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, NStatusCode, TsRequest};
 use ironrdp_connector::sspi::generator::{GeneratorState, NetworkRequest};
 use ironrdp_connector::sspi::ntlm::NtlmConfig;
-use ironrdp_connector::sspi::{self, AuthIdentity, NegotiateConfig, Username};
+use ironrdp_connector::sspi::{self, AuthIdentity, NTLM_HASH_PREFIX, NegotiateConfig, Username};
 use ironrdp_connector::{
     ConnectorError, ConnectorErrorExt as _, ConnectorErrorKind, ConnectorResult, DesktopSize, Sequence, Written,
     encode_x224_packet,
@@ -2830,15 +2830,18 @@ async fn credssp_drops_the_credential_list_when_it_ends(
     assert!(!acceptor.__test_holds_credential_list());
 }
 
-/// Without CredSSP, the acceptor drops the credential list once it has checked the Client Info credentials.
-// oracle: mutant keeping the list for the acceptor's lifetime, or dropping it only after a successful logon
+/// Without CredSSP, the acceptor drops the credential list and the CredSSP user list once it has checked the Client
+/// Info credentials.
+// oracle: mutant keeping a list for the acceptor's lifetime, or dropping it only after a successful logon
 #[rstest::rstest]
 #[case::accepted("bob", "hunter2", true)]
 #[case::refused("bob", "secret", false)]
-fn client_info_check_drops_the_credential_list(#[case] username: &str, #[case] password: &str, #[case] accepted: bool) {
+fn client_info_check_drops_both_lists(#[case] username: &str, #[case] password: &str, #[case] accepted: bool) {
     let mut acceptor = Acceptor::new(SecurityProtocol::SSL, DESKTOP_SIZE, Vec::new(), None);
     acceptor.set_credential_list(two_accounts());
+    acceptor.set_credssp_users(credssp_users());
     assert!(acceptor.__test_holds_credential_list());
+    assert!(acceptor.__test_holds_credssp_users());
 
     let result = client_info_logon_on(
         &mut acceptor,
@@ -2851,6 +2854,7 @@ fn client_info_check_drops_the_credential_list(#[case] username: &str, #[case] p
 
     assert_eq!(result.is_ok(), accepted, "{result:?}");
     assert!(!acceptor.__test_holds_credential_list());
+    assert!(!acceptor.__test_holds_credssp_users());
 }
 
 /// Which framing a hand-driven CredSSP client puts its NTLM messages in.
@@ -3838,12 +3842,12 @@ async fn accept_spnego_credssp(
     username: &str,
     password: &str,
 ) -> (ConnectorResult<()>, SetupHandler, Vec<Vec<u8>>) {
-    accept_spnego_credssp_with(negotiated_acceptor(protocol), username, password).await
+    run_spnego_credssp(&mut negotiated_acceptor(protocol), username, password).await
 }
 
-/// Like [`accept_spnego_credssp`], against `acceptor`.
-async fn accept_spnego_credssp_with(
-    mut acceptor: Acceptor,
+/// Runs CredSSP for an SPNEGO client as `username`/`password` against `acceptor`.
+async fn run_spnego_credssp(
+    acceptor: &mut Acceptor,
     username: &str,
     password: &str,
 ) -> (ConnectorResult<()>, SetupHandler, Vec<Vec<u8>>) {
@@ -3859,7 +3863,7 @@ async fn accept_spnego_credssp_with(
     let mut handler = SetupHandler::default();
     let result = accept_credssp_with(
         &mut framed,
-        &mut acceptor,
+        acceptor,
         &mut NoNetwork,
         "client.example.com".to_owned().into(),
         public_key,
@@ -3898,7 +3902,7 @@ async fn spnego_logon(
 ) -> (ConnectorResult<()>, SetupHandler) {
     let mut acceptor = negotiated_acceptor_expecting(SecurityProtocol::HYBRID_EX, None);
     acceptor.set_credential_list(accounts);
-    let (result, handler, _) = accept_spnego_credssp_with(acceptor, username, password).await;
+    let (result, handler, _) = run_spnego_credssp(&mut acceptor, username, password).await;
     (result, handler)
 }
 
@@ -4007,6 +4011,198 @@ async fn credssp_failed_spnego_logon_is_reported_as_logon_failure(#[case] userna
     assert!(handler.received.is_empty());
     let ts_request = TsRequest::from_buffer(outgoing.last().unwrap()).unwrap();
     assert_eq!(ts_request.error_code, Some(NStatusCode::LOGON_FAILURE));
+}
+
+/// The users CredSSP checks clients against, each with the NT hash of its password.
+const CREDSSP_USERS: [(&str, &str); 2] = [
+    ("anna", "37c40f9603acae8515078ec016e9c02d"), // anna-rd-pass
+    ("bert", "f84632917e3135b981715bccce7ea839"), // bert-rd-pass
+];
+
+fn credssp_users() -> Vec<CredsspAuthIdentity> {
+    CREDSSP_USERS
+        .iter()
+        .map(|(user, hash)| CredsspAuthIdentity {
+            username: Username::new(user, None).unwrap(),
+            password: format!("{NTLM_HASH_PREFIX}{hash}").into(),
+        })
+        .collect()
+}
+
+/// A HYBRID acceptor past the security upgrade with no fixed identity, checking CredSSP against [`CREDSSP_USERS`].
+fn acceptor_with_credssp_users() -> Acceptor {
+    let mut acceptor = negotiated_acceptor_expecting(SecurityProtocol::HYBRID, None);
+    acceptor.set_credssp_users(credssp_users());
+    acceptor
+}
+
+/// Runs CredSSP for a bare NTLM client as `username`/`password` against [`acceptor_with_credssp_users`].
+/// Returns the result, the acceptor and the frames it wrote.
+async fn accept_credssp_from_user_list(
+    username: &str,
+    password: &str,
+) -> (ConnectorResult<()>, Acceptor, Vec<Vec<u8>>) {
+    accept_bare_ntlm_credssp(acceptor_with_credssp_users(), username, password).await
+}
+
+/// Runs CredSSP for a bare NTLM client as `username`/`password` against `acceptor`.
+/// Returns the result, the acceptor and the frames it wrote.
+async fn accept_bare_ntlm_credssp(
+    mut acceptor: Acceptor,
+    username: &str,
+    password: &str,
+) -> (ConnectorResult<()>, Acceptor, Vec<Vec<u8>>) {
+    let public_key = vec![0x42; 32];
+    let (mut client, request) = CredsspSequence::init(
+        ironrdp_connector::Credentials::UsernamePassword {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        },
+        None,
+        SecurityProtocol::HYBRID,
+        "server.example.com".to_owned().into(),
+        public_key.clone(),
+        CredsspAuth::Ntlm,
+    )
+    .unwrap();
+    let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: [client_credssp_message(&mut client, request)].into(),
+        credssp_client: Some(client),
+        ..HandshakeStream::default()
+    });
+    let outgoing = Rc::clone(&framed.get_inner().0.outgoing);
+    let result = accept_credssp_with(
+        &mut framed,
+        &mut acceptor,
+        &mut NoNetwork,
+        "client.example.com".to_owned().into(),
+        public_key,
+        None,
+        &mut SetupHandler::default(),
+    )
+    .await;
+    let outgoing = outgoing.borrow().clone();
+    (result, acceptor, outgoing)
+}
+
+#[tokio::test]
+async fn credssp_finds_each_users_hash_in_the_list() {
+    let (result, acceptor, _) = accept_credssp_from_user_list("bert", "bert-rd-pass").await;
+
+    result.unwrap();
+    let received = acceptor.received_credentials().expect("CredSSP delegates the password");
+    assert_eq!(received.origin, ironrdp_acceptor::CredentialOrigin::CredSspDelegated);
+    assert_eq!(received.credentials.username, "bert");
+    assert_eq!(received.credentials.domain, None);
+    assert_eq!(received.credentials.password, "bert-rd-pass");
+}
+
+#[rstest::rstest]
+#[case::down_level("DOMAIN\\bert", "bert", Some("DOMAIN"))]
+#[case::upn("bert@host", "bert@host", None)]
+#[tokio::test]
+async fn credssp_bare_ntlm_matches_a_listed_user_by_account_name_whatever_the_domain(
+    #[case] sent: &str,
+    #[case] username: &str,
+    #[case] domain: Option<&str>,
+) {
+    let (result, acceptor, _) = accept_credssp_from_user_list(sent, "bert-rd-pass").await;
+
+    result.unwrap();
+    let received = acceptor.received_credentials().expect("CredSSP delegates the password");
+    assert_eq!(received.origin, ironrdp_acceptor::CredentialOrigin::CredSspDelegated);
+    assert_eq!(received.credentials.username, username);
+    assert_eq!(received.credentials.domain.as_deref(), domain);
+    assert_eq!(received.credentials.password, "bert-rd-pass");
+}
+
+#[tokio::test]
+async fn credssp_refuses_a_user_the_list_does_not_hold() {
+    let (result, acceptor, outgoing) = accept_credssp_from_user_list("carl", "carl-rd-pass").await;
+
+    assert!(result.is_err(), "an unknown user fails CredSSP");
+    assert!(acceptor.received_credentials().is_none());
+    let ts_request = TsRequest::from_buffer(outgoing.last().unwrap()).unwrap();
+    assert_eq!(ts_request.error_code, Some(NStatusCode::LOGON_FAILURE));
+}
+
+#[tokio::test]
+async fn credssp_refuses_a_wrong_password_for_a_listed_user() {
+    let (result, acceptor, outgoing) = accept_credssp_from_user_list("anna", "bert-rd-pass").await;
+
+    assert!(result.is_err(), "anna's hash does not accept bert's password");
+    assert!(acceptor.received_credentials().is_none());
+    let ts_request = TsRequest::from_buffer(outgoing.last().unwrap()).unwrap();
+    assert_eq!(ts_request.error_code, Some(NStatusCode::LOGON_FAILURE));
+}
+
+#[rstest::rstest]
+#[case::accepted("bert", "bert-rd-pass", true)]
+#[case::refused("carl", "carl-rd-pass", false)]
+#[tokio::test]
+async fn credssp_drops_the_user_list_when_it_ends(
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] accepted: bool,
+) {
+    let (result, acceptor, _) = accept_credssp_from_user_list(username, password).await;
+
+    assert_eq!(result.is_ok(), accepted);
+    assert!(
+        !acceptor.__test_holds_credssp_users(),
+        "the acceptor holds no user list after CredSSP"
+    );
+}
+
+/// With both lists set, CredSSP checks the user list alone and drops both when it ends.
+#[rstest::rstest]
+#[case::listed_user("bert", "bert-rd-pass", true)]
+#[case::credential_list_account("bob", "hunter2", false)]
+#[tokio::test]
+async fn credssp_with_both_lists_checks_the_user_list_and_drops_both(
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] accepted: bool,
+) {
+    let mut acceptor = acceptor_with_credssp_users();
+    acceptor.set_credential_list(two_accounts());
+
+    let (result, acceptor, _) = accept_bare_ntlm_credssp(acceptor, username, password).await;
+
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+    assert!(!acceptor.__test_holds_credssp_users(), "user list after CredSSP");
+    assert!(
+        !acceptor.__test_holds_credential_list(),
+        "credential list after CredSSP"
+    );
+}
+
+#[tokio::test]
+async fn credssp_refused_logon_drops_the_user_list() {
+    let mut acceptor = acceptor_with_credssp_users();
+    acceptor.refuse_logon(NStatusCode::ACCOUNT_LOCKED_OUT);
+
+    let (result, acceptor, outgoing) = accept_bare_ntlm_credssp(acceptor, "bert", "bert-rd-pass").await;
+
+    assert!(result.is_err(), "a refused logon fails CredSSP");
+    let ts_request = TsRequest::from_buffer(outgoing.last().unwrap()).unwrap();
+    assert_eq!(ts_request.error_code, Some(NStatusCode::ACCOUNT_LOCKED_OUT));
+    assert!(
+        !acceptor.__test_holds_credssp_users(),
+        "user list after a refused logon"
+    );
+}
+
+#[tokio::test]
+async fn credssp_spnego_client_finds_its_user_in_the_list() {
+    let mut acceptor = acceptor_with_credssp_users();
+    let (result, _, _) = run_spnego_credssp(&mut acceptor, "bert", "bert-rd-pass").await;
+
+    result.unwrap();
+    let received = acceptor.received_credentials().expect("CredSSP delegates the password");
+    assert_eq!(received.origin, ironrdp_acceptor::CredentialOrigin::CredSspDelegated);
+    assert_eq!(received.credentials.username, "bert");
+    assert_eq!(received.credentials.password, "bert-rd-pass");
 }
 
 #[cfg(windows)]

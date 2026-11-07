@@ -536,8 +536,9 @@ where
         S: FramedRead + FramedWrite,
         N: NetworkClient,
     {
-        // Taken first, so that the list is dropped whichever way CredSSP ends.
+        // Taken first, so that the lists are dropped whichever way CredSSP ends.
         let accepted = acceptor.creds.take();
+        let users = acceptor.credssp_users.take();
 
         if let Some(status) = acceptor.logon_refusal {
             return refuse_logon(framed, status).await;
@@ -553,39 +554,41 @@ where
             }
         }
 
-        let accepted = accepted.as_deref().unwrap_or_default();
-        if accepted.is_empty() {
-            return Err(general_err!("no credentials while doing credssp"));
-        }
-        let identities = accepted
-            .iter()
-            .enumerate()
-            .map(|(index, creds)| {
-                let username = if creds.domain.is_none() && creds.username.contains(['\\', '@']) {
-                    Username::parse(&creds.username)
-                } else {
-                    Username::new(&creds.username, creds.domain.as_deref())
-                }
-                .map_err(|e| {
-                    reason_err!(
-                        "invalid username",
-                        "accepted credentials entry {index} ({:?}): {e}",
-                        creds.username
-                    )
-                })?;
-                Ok(AuthIdentity {
-                    username,
-                    password: creds.password.expose_secret().clone().into(),
+        let identities;
+        let source = if let Some(users) = &users {
+            credssp::Source::Users(users)
+        } else {
+            let accepted = accepted.as_deref().unwrap_or_default();
+            if accepted.is_empty() {
+                return Err(general_err!("no credentials while doing credssp"));
+            }
+            identities = accepted
+                .iter()
+                .enumerate()
+                .map(|(index, creds)| {
+                    let username = if creds.domain.is_none() && creds.username.contains(['\\', '@']) {
+                        Username::parse(&creds.username)
+                    } else {
+                        Username::new(&creds.username, creds.domain.as_deref())
+                    }
+                    .map_err(|e| {
+                        reason_err!(
+                            "invalid username",
+                            "accepted credentials entry {index} ({:?}): {e}",
+                            creds.username
+                        )
+                    })?;
+                    Ok(AuthIdentity {
+                        username,
+                        password: creds.password.expose_secret().clone().into(),
+                    })
                 })
-            })
-            .collect::<ConnectorResult<Vec<_>>>()?;
+                .collect::<ConnectorResult<Vec<_>>>()?;
+            credssp::Source::Accepted(&identities)
+        };
 
-        let mut sequence = credssp::CredsspSequence::init_with_identities(
-            &identities,
-            client_computer_name,
-            public_key,
-            kerberos_config,
-        )?;
+        let mut sequence =
+            credssp::CredsspSequence::with_source(source, client_computer_name, public_key, kerberos_config)?;
 
         loop {
             let Some(next_pdu_hint) = sequence.next_pdu_hint()? else {

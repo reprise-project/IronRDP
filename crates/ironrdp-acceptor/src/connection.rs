@@ -184,6 +184,7 @@ pub struct Acceptor {
     pub(crate) creds: Option<Vec<AcceptedCredentials>>,
     pub(crate) credssp_backend: crate::CredsspBackend,
     pub(crate) logon_refusal: Option<NStatusCode>,
+    pub(crate) credssp_users: Option<Vec<AuthIdentity>>,
     received_credentials: Option<ReceivedCredentials>,
     credentials_handled: bool,
     received_auto_reconnect: Option<ClientAutoReconnect>,
@@ -715,6 +716,7 @@ impl Acceptor {
             creds: creds.map(|creds| vec![creds.into()]),
             credssp_backend: crate::CredsspBackend::default(),
             logon_refusal: None,
+            credssp_users: None,
             received_credentials: None,
             credentials_handled: false,
             received_auto_reconnect: None,
@@ -852,6 +854,20 @@ impl Acceptor {
     /// [MS-CSSP] 2.2.1: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/6aac4dea-08ef-47a6-8747-22ea7f6d8685
     pub fn refuse_logon(&mut self, status: NStatusCode) {
         self.logon_refusal = Some(status);
+    }
+
+    /// Checks CredSSP against `users` in place of the accepted credentials, and drops them when it ends.
+    /// A connection without CredSSP drops them at the Client Info PDU.
+    /// Passwords may be `$NTLM$:<hex>`.
+    /// Bare NTLM ignores the client's domain; SPNEGO needs an entry with the client's exact user and domain form.
+    pub fn set_credssp_users(&mut self, users: Vec<AuthIdentity>) {
+        self.credssp_users = Some(users);
+    }
+
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_holds_credssp_users(&self) -> bool {
+        self.credssp_users.is_some()
     }
 
     /// Allows ClientInfo credentials to be validated by an external logon provider.
@@ -1076,6 +1092,7 @@ impl Acceptor {
             creds: consumed.creds,
             credssp_backend: consumed.credssp_backend,
             logon_refusal: consumed.logon_refusal,
+            credssp_users: None,
             received_credentials: consumed.received_credentials,
             credentials_handled: consumed.credentials_handled,
             received_auto_reconnect: consumed.received_auto_reconnect,
@@ -1344,7 +1361,8 @@ impl Acceptor {
         self.credentials_handled = false;
     }
 
-    /// Moves past CredSSP and drops the accepted credentials, which a CredSSP exchange run elsewhere did not use.
+    /// Moves past CredSSP and drops the accepted credentials and the CredSSP user list, which a CredSSP exchange run
+    /// elsewhere did not use.
     ///
     /// # Panics
     ///
@@ -1352,6 +1370,7 @@ impl Acceptor {
     pub fn mark_credssp_as_done(&mut self) {
         assert!(self.should_perform_credssp());
         self.creds = None;
+        self.credssp_users = None;
         let res = self
             .step(&[], None, &mut WriteBuf::new())
             .expect("transition to next state");
@@ -1998,6 +2017,7 @@ impl Sequence for Acceptor {
                 if !protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX) {
                     let creds = client_info.client_info.credentials;
                     let accepted = self.creds.take();
+                    self.credssp_users = None;
 
                     if !self.allow_unverified_credentials
                         && let Some(accepted) = &accepted
