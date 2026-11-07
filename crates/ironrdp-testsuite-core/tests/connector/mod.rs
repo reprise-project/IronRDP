@@ -18,7 +18,7 @@ mod server_core_data;
     deprecated,
     reason = "a `Config` literal must name every field, including the deprecated one"
 )]
-fn test_config() -> ironrdp_connector::Config {
+pub(crate) fn test_config() -> ironrdp_connector::Config {
     ironrdp_connector::Config {
         desktop_size: DesktopSize {
             width: 1024,
