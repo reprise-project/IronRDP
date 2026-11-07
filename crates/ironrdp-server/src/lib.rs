@@ -46,7 +46,7 @@ pub use handler::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler}
 #[cfg(feature = "helper")]
 pub use helper::TlsIdentityCtx;
 pub use ironrdp_acceptor::{
-    Acceptor, CredentialOrigin, CredsspAuthIdentity, CredsspBackend, NStatusCode, ReceivedCredentials,
+    Acceptor, CredentialOrigin, CredsspAuthIdentity, CredsspBackend, NStatusCode, ReceivedCredentials, ReplayStep,
 };
 pub use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
 pub use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
@@ -71,8 +71,9 @@ pub use server::{
     ConnectionInfo, ConnectionPolicy, ConnectionSource, CredentialDecision, CredentialValidationError,
     CredentialValidator, Credentials, DynamicChannelFactory, ErrorInfoDisconnectHandle, ExactMatchCredentialValidator,
     IncomingConnection, NextConnection, PendingSession, PostConnectionAction, RdpServer, RdpServerHandle,
-    RdpServerOptions, RdpServerSecurity, ServerEvent, ServerEventSender, ServerRedirectionHandle, SessionOutcome,
-    StaticChannelFactory, TransportTls, WindowingOrders, WindowingOrdersStatus, pick_remotefx_entropy_coder,
+    RdpServerOptions, RdpServerSecurity, Resumed, ServerEvent, ServerEventSender, ServerRedirectionHandle,
+    SessionOutcome, StaticChannelFactory, TransportTls, WindowingOrders, WindowingOrdersStatus,
+    pick_remotefx_entropy_coder,
 };
 #[cfg(feature = "__test")]
 pub use server::{
