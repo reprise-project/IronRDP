@@ -20,7 +20,7 @@ mod util;
 pub use ironrdp_connector::sspi::credssp::NStatusCode;
 pub use ironrdp_connector::sspi::{AuthIdentity as CredsspAuthIdentity, UsernameParts};
 pub use ironrdp_connector::{ConnectorError, ConnectorErrorExt, ConnectorResult, DesktopSize};
-use ironrdp_pdu::rdp::client_info::{ClientInfoFlags, Credentials};
+use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
 use ironrdp_pdu::{gcc, nego};
 
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
@@ -534,6 +534,7 @@ where
         S: FramedRead + FramedWrite,
         N: NetworkClient,
     {
+        let users = acceptor.credssp_users.take();
         if let Some(status) = acceptor.logon_refusal {
             return refuse_logon(framed, status).await;
         }
@@ -549,9 +550,8 @@ where
         }
 
         let identities;
-        let source = if let Some(users) = &acceptor.credssp_users {
-            identities = users.iter().map(auth_identity).collect::<ConnectorResult<Vec<_>>>()?;
-            credssp::Source::Users(&identities)
+        let source = if let Some(users) = &users {
+            credssp::Source::Users(users)
         } else {
             let accepted = acceptor.creds.as_deref().unwrap_or_default();
             if accepted.is_empty() {
@@ -630,17 +630,4 @@ where
 
         Ok(())
     }
-}
-
-fn auth_identity(creds: &Credentials) -> ConnectorResult<AuthIdentity> {
-    let username = if creds.domain.is_none() && creds.username.contains(['\\', '@']) {
-        Username::parse(&creds.username)
-    } else {
-        Username::new(&creds.username, creds.domain.as_deref())
-    }
-    .map_err(|e| custom_err!("invalid username", e))?;
-    Ok(AuthIdentity {
-        username,
-        password: creds.password.clone().into(),
-    })
 }
