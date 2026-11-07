@@ -20,7 +20,7 @@ mod util;
 pub use ironrdp_connector::sspi::credssp::NStatusCode;
 pub use ironrdp_connector::sspi::{AuthIdentity as CredsspAuthIdentity, UsernameParts};
 pub use ironrdp_connector::{ConnectorError, ConnectorErrorExt, ConnectorResult, DesktopSize};
-use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
+use ironrdp_pdu::rdp::client_info::{ClientInfoFlags, Credentials};
 use ironrdp_pdu::{gcc, nego};
 
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
@@ -548,39 +548,42 @@ where
             }
         }
 
-        let accepted = acceptor.creds.as_deref().unwrap_or_default();
-        if accepted.is_empty() {
-            return Err(general_err!("no credentials while doing credssp"));
-        }
-        let identities = accepted
-            .iter()
-            .enumerate()
-            .map(|(index, creds)| {
-                let username = if creds.domain.is_none() && creds.username.contains(['\\', '@']) {
-                    Username::parse(&creds.username)
-                } else {
-                    Username::new(&creds.username, creds.domain.as_deref())
-                }
-                .map_err(|e| {
-                    reason_err!(
-                        "invalid username",
-                        "accepted credentials entry {index} ({:?}): {e}",
-                        creds.username
-                    )
-                })?;
-                Ok(AuthIdentity {
-                    username,
-                    password: creds.password.clone().into(),
+        let identities;
+        let source = if let Some(users) = &acceptor.credssp_users {
+            identities = users.iter().map(auth_identity).collect::<ConnectorResult<Vec<_>>>()?;
+            credssp::Source::Users(&identities)
+        } else {
+            let accepted = acceptor.creds.as_deref().unwrap_or_default();
+            if accepted.is_empty() {
+                return Err(general_err!("no credentials while doing credssp"));
+            }
+            identities = accepted
+                .iter()
+                .enumerate()
+                .map(|(index, creds)| {
+                    let username = if creds.domain.is_none() && creds.username.contains(['\\', '@']) {
+                        Username::parse(&creds.username)
+                    } else {
+                        Username::new(&creds.username, creds.domain.as_deref())
+                    }
+                    .map_err(|e| {
+                        reason_err!(
+                            "invalid username",
+                            "accepted credentials entry {index} ({:?}): {e}",
+                            creds.username
+                        )
+                    })?;
+                    Ok(AuthIdentity {
+                        username,
+                        password: creds.password.clone().into(),
+                    })
                 })
-            })
-            .collect::<ConnectorResult<Vec<_>>>()?;
+                .collect::<ConnectorResult<Vec<_>>>()?;
+            credssp::Source::Accepted(&identities)
+        };
 
-        let mut sequence = credssp::CredsspSequence::init_with_identities(
-            &identities,
-            client_computer_name,
-            public_key,
-            kerberos_config,
-        )?;
+        let mut sequence =
+            credssp::CredsspSequence::with_source(source, client_computer_name, public_key, kerberos_config)?;
 
         loop {
             let Some(next_pdu_hint) = sequence.next_pdu_hint()? else {
@@ -627,4 +630,17 @@ where
 
         Ok(())
     }
+}
+
+fn auth_identity(creds: &Credentials) -> ConnectorResult<AuthIdentity> {
+    let username = if creds.domain.is_none() && creds.username.contains(['\\', '@']) {
+        Username::parse(&creds.username)
+    } else {
+        Username::new(&creds.username, creds.domain.as_deref())
+    }
+    .map_err(|e| custom_err!("invalid username", e))?;
+    Ok(AuthIdentity {
+        username,
+        password: creds.password.clone().into(),
+    })
 }
