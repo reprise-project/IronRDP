@@ -14,9 +14,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use ironrdp_acceptor::{
-    Acceptor, AcceptorResult, AcceptorState, BeginResult, ConnectionSetupHandler, ConnectorError,
-    ConnectorErrorExt as _, CredentialOrigin, CredsspBackend, DesktopSize, NStatusCode, ReceivedCredentials,
-    ReplayStep,
+    Acceptor, AcceptorResult, BeginResult, ConnectionSetupHandler, ConnectorError, ConnectorErrorExt as _,
+    CredentialOrigin, CredsspBackend, DesktopSize, NStatusCode, ReceivedCredentials, ReplayStep,
 };
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::CliprdrServer;
@@ -4177,26 +4176,21 @@ impl RdpServer {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        self.clear_bound_connection();
-        self.discard_stale_session_events().await;
-
-        let size = self.display.lock().await.size().await;
+        let size = self.begin_connection().await;
         let capabilities = capabilities::capabilities(&self.opts, size);
         let mut acceptor = Acceptor::new(resumed.security, size, capabilities, None);
         if let Some(creds) = self.creds.clone() {
             acceptor.set_credential_list(creds);
         }
         acceptor.set_honor_client_desktop_size(self.opts.honor_client_desktop_size);
+        acceptor.set_honor_client_monitor_layout(self.opts.honor_client_monitor_layout);
         // Before the replay: Basic Settings gives channel IDs only to the static channels attached by then.
         let channels = self.attach_channels(&mut acceptor).await;
 
         acceptor
             .replay(&resumed.steps)
             .map_err_kind("replay", ServerErrorKind::Connector)?;
-        if !matches!(
-            acceptor.state().as_any().downcast_ref(),
-            Some(AcceptorState::LicensingExchange { .. })
-        ) {
+        if !acceptor.is_licensing() {
             return Err(ServerError::reason(
                 "replay",
                 format!(
@@ -4278,8 +4272,8 @@ impl RdpServer {
         self.finalize_negotiated(negotiated).await
     }
 
-    /// `peer` is the address that [`ConnectionHandler::on_accept`] accepted, if any.
-    async fn prepare_pending_connection(&mut self, peer: Option<SocketAddr>) -> PendingConnection {
+    /// Clears the previous connection and returns the desktop size a new acceptor starts with.
+    async fn begin_connection(&mut self) -> DesktopSize {
         self.clear_bound_connection();
 
         // Before negotiation, so nothing the previous session left queued can
@@ -4287,7 +4281,12 @@ impl RdpServer {
         // `discard_stale_session_events`.
         self.discard_stale_session_events().await;
 
-        let size = self.display.lock().await.size().await;
+        self.display.lock().await.size().await
+    }
+
+    /// `peer` is the address that [`ConnectionHandler::on_accept`] accepted, if any.
+    async fn prepare_pending_connection(&mut self, peer: Option<SocketAddr>) -> PendingConnection {
+        let size = self.begin_connection().await;
         let mut pending = PendingConnection::new(
             &self.opts,
             size,
