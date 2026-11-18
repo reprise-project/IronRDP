@@ -955,6 +955,7 @@ async fn a_client_still_sending_when_the_display_fails_gets_the_reason() {
 /// cannot start, but still a provider-initiated Disconnect Provider Ultimatum, so it does not take the end of the
 /// session for a lost connection and reconnect.
 // oracle: spec MS-RDPBCGR §3.1.5.1.1
+// oracle: spec MS-RDPBCGR §3.3.5.7.1
 // oracle: regression #2388
 #[tokio::test]
 async fn a_display_that_cannot_start_tells_a_client_without_error_info_that_the_server_ended_the_session() {
@@ -968,8 +969,9 @@ async fn a_display_that_cannot_start_tells_a_client_without_error_info_that_the_
     );
 }
 
-/// Other display errors close the connection as before, with no Set Error Info PDU.
-// oracle: mutant a display error without ErrorInfo sending a Set Error Info PDU
+/// Other display errors close the connection with nothing sent.
+// oracle: mutant sending a Set Error Info PDU or the Disconnect Provider Ultimatum for a display error that carries no
+// error code
 #[tokio::test]
 async fn a_display_error_without_error_info_sends_no_reason() {
     let (reasons, _) = Box::pin(run_failing_display_probe(None, true, false)).await;
@@ -1354,7 +1356,7 @@ impl RdpServerDisplay for FailingDisplay {
 // oracle: regression #2384
 #[tokio::test]
 async fn a_disconnect_tells_a_client_without_error_info_that_the_server_ended_the_session() {
-    let reasons = Box::pin(run_disconnect_probe(false, false)).await;
+    let reasons = Box::pin(run_disconnect_probe(Eviction::Disconnect, false, false)).await;
     assert!(
         matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
         "{reasons:?}"
@@ -1366,7 +1368,7 @@ async fn a_disconnect_tells_a_client_without_error_info_that_the_server_ended_th
 // oracle: spec MS-RDPBCGR §1.3.1.4.3
 #[tokio::test]
 async fn a_disconnect_tells_an_error_info_client_the_reason_before_the_ultimatum() {
-    let reasons = Box::pin(run_disconnect_probe(true, false)).await;
+    let reasons = Box::pin(run_disconnect_probe(Eviction::Disconnect, true, false)).await;
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
 }
 
@@ -1378,7 +1380,7 @@ async fn a_disconnect_tells_an_error_info_client_the_reason_before_the_ultimatum
 // oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/core/transport.c
 #[tokio::test]
 async fn a_client_still_sending_when_the_server_disconnects_it_gets_the_reason_and_the_ultimatum() {
-    let reasons = Box::pin(run_disconnect_probe(true, true)).await;
+    let reasons = Box::pin(run_disconnect_probe(Eviction::Disconnect, true, true)).await;
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
 }
 
@@ -1479,28 +1481,76 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
 const DISCONNECT_REASON: ErrorInfo =
     ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnectByuser);
 
-/// Connects a client that sets `RNS_UD_CS_SUPPORT_ERRINFO_PDU` when `error_info` is true, ends the session with
-/// `ServerEvent::Disconnect(DISCONNECT_REASON)`, and returns every reason the client got for the end, in order.
+/// A client that another client takes the session from, and that did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, gets no
+/// reason, but still a provider-initiated Disconnect Provider Ultimatum, so it does not reconnect and take the session
+/// back.
+// oracle: spec MS-RDPBCGR §3.1.5.1.1
+// oracle: spec MS-RDPBCGR §3.3.5.7.1
+#[tokio::test]
+async fn a_takeover_tells_a_client_without_error_info_that_the_server_ended_the_session() {
+    let reasons = Box::pin(run_disconnect_probe(Eviction::Takeover, false, false)).await;
+    assert!(
+        matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
+        "{reasons:?}"
+    );
+}
+
+/// A client that another client takes the session from gets `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION` in a Set Error
+/// Info PDU, then the Disconnect Provider Ultimatum.
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
+// oracle: spec MS-RDPBCGR §2.2.5.1.1
+#[tokio::test]
+async fn a_takeover_tells_an_error_info_client_the_reason_before_the_ultimatum() {
+    let reasons = Box::pin(run_disconnect_probe(Eviction::Takeover, true, false)).await;
+    assert_reason_then_ultimatum(
+        &reasons,
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::DisconnectedByOtherconnection),
+    );
+}
+
+/// How the server ends a probed client's session.
+#[derive(Clone, Copy)]
+enum Eviction {
+    /// The server gets `ServerEvent::Disconnect(DISCONNECT_REASON)`.
+    Disconnect,
+    /// A second client logs in and takes the session over.
+    Takeover,
+}
+
+/// Connects a client that sets `RNS_UD_CS_SUPPORT_ERRINFO_PDU` when `error_info` is true, ends its session as `end`
+/// says, and returns every reason the client got for the end, in order.
 ///
 /// With `client_keeps_sending`, the client sends input while the server ends the session, before it reads anything,
 /// as [`keep_sending`] describes.
-async fn run_disconnect_probe(error_info: bool, client_keeps_sending: bool) -> Vec<session::GracefulDisconnectReason> {
-    let identity = test_tls_identity();
-    let (display_tx, display_rx) = mpsc::unbounded_channel();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_tls(identity.make_acceptor().expect("failed to build TLS acceptor"))
-        .with_input_handler(TestInputHandler)
-        .with_display_handler(TestDisplay {
-            rx: Arc::new(Mutex::new(display_rx)),
-            offers_display_control: false,
-        })
-        .build();
-    server.set_credentials(Some(server::Credentials {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-        domain: None,
-    }));
+async fn run_disconnect_probe(
+    end: Eviction,
+    error_info: bool,
+    client_keeps_sending: bool,
+) -> Vec<session::GracefulDisconnectReason> {
+    let (mut server, display_tx, config) = match end {
+        Eviction::Disconnect => {
+            let (display_tx, display_rx) = mpsc::unbounded_channel();
+            let mut server = RdpServer::builder()
+                .with_addr(([127, 0, 0, 1], 0))
+                .with_tls(test_tls_identity().make_acceptor().expect("failed to build TLS acceptor"))
+                .with_input_handler(TestInputHandler)
+                .with_display_handler(TestDisplay {
+                    rx: Arc::new(Mutex::new(display_rx)),
+                    offers_display_control: false,
+                })
+                .build();
+            server.set_credentials(Some(server::Credentials {
+                username: USERNAME.into(),
+                password: PASSWORD.into(),
+                domain: None,
+            }));
+            (server, display_tx, default_client_config())
+        }
+        Eviction::Takeover => {
+            let (server, display_tx) = hybrid_server();
+            (server, display_tx, hybrid_client_config())
+        }
+    };
     if client_keeps_sending {
         server.set_close_timeout_for_test(UNHURRIED_CLOSE);
     }
@@ -1516,7 +1566,7 @@ async fn run_disconnect_probe(error_info: bool, client_keeps_sending: bool) -> V
             });
 
             let server_addr = local_addr_of(&ev).await;
-            let make_connector = |client_addr| connector::ClientConnector::new(default_client_config(), client_addr);
+            let make_connector = |client_addr| connector::ClientConnector::new(config.clone(), client_addr);
             let (mut framed, connection_result) =
                 connect_client_with(server_addr, make_connector, |stream| ErrorInfoOptOut {
                     inner: stream,
@@ -1538,7 +1588,22 @@ async fn run_disconnect_probe(error_info: bool, client_keeps_sending: bool) -> V
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
 
-            ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
+            // The second client holds the session until the probe ends.
+            let _second = match end {
+                Eviction::Disconnect => {
+                    ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
+                    None
+                }
+                Eviction::Takeover => {
+                    let connect = connect_client(server_addr, |client_addr| {
+                        connector::ClientConnector::new(hybrid_client_config(), client_addr)
+                    });
+                    let second = tokio::time::timeout(Duration::from_secs(10), connect)
+                        .await
+                        .expect("the authenticated newcomer must be served (Preempt), not queued");
+                    Some(second)
+                }
+            };
             if client_keeps_sending {
                 keep_sending(&mut framed)
                     .await
