@@ -56,6 +56,10 @@ impl DvcProcessor for AInputHandler {
         ironrdp_ainput::CHANNEL_NAME
     }
 
+    fn max_message_size(&self) -> Option<usize> {
+        Some(4096)
+    }
+
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         use ironrdp_ainput::{ServerPdu, VersionPdu};
 
