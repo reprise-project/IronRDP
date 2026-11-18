@@ -276,3 +276,19 @@ fn closing_advanced_input_returns_the_mouse_to_core_input() {
         "{outputs:?}"
     );
 }
+
+#[test]
+fn advanced_input_and_display_control_reassemble_a_bounded_message() {
+    use ironrdp_dvc::DvcProcessor as _;
+
+    let limits = [
+        ("ainput", AInputHandler::new().max_message_size()),
+        (
+            "displaycontrol",
+            DisplayControlServer::new(DisplayControlCapabilities::single_monitor()).max_message_size(),
+        ),
+    ];
+    for (channel, limit) in limits {
+        assert!(limit.is_some(), "{channel} has no reassembly limit");
+    }
+}

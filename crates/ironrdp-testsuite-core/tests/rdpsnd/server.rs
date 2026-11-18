@@ -681,3 +681,18 @@ fn closing_the_dynamic_channel_stops_the_stream_once() {
     drop(rdpsnd);
     assert_eq!(rec.lock().expect("poisoned").stop_calls, 1);
 }
+
+#[test]
+fn static_and_dynamic_servers_reassemble_a_bounded_message() {
+    let handler = || {
+        Box::new(FakeHandler {
+            formats: vec![fmt(WaveFormat::PCM, 44100)],
+            rec: Arc::new(Mutex::new(Recording::default())),
+            start_ok: true,
+        })
+    };
+    let (_, dynamic) = RdpsndServer::new_dynamic(handler());
+
+    assert!(RdpsndServer::new(handler()).max_message_size().is_some());
+    assert!(dynamic.max_message_size().is_some());
+}
