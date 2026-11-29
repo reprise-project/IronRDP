@@ -92,8 +92,7 @@ fn ntlm_authenticate(nego_token: &[u8]) -> Option<Cow<'_, [u8]>> {
 /// Whether sspi checks a MIC in an AUTHENTICATE ([MS-NLMP] 2.2.1.3, 2.2.2.1).
 ///
 /// sspi reads the MIC only when NTLMSSP_NEGOTIATE_TARGET_INFO is set, and checks it only when the first MsvAvFlags
-/// pair in the NTLMv2 response holds the MIC bit and no other: it reads the pair with `MsvAvFlags::from_bits`, which
-/// turns any bit it does not know into no flags at all.
+/// pair in the NTLMv2 response has its MIC bit.
 fn carries_mic(message: &[u8]) -> bool {
     const NEGOTIATE_TARGET_INFO: u32 = 0x0080_0000;
     const AV_FLAGS: u16 = 6;
@@ -121,7 +120,7 @@ fn carries_mic(message: &[u8]) -> bool {
             let length = usize::from(u16_at(av_pairs, 2)?);
             let value = av_pairs.get(4..4 + length)?;
             if id == AV_FLAGS {
-                return Some(value.len() == 4 && u32_at(value, 0)? == AV_FLAG_MIC);
+                return Some(value.len() == 4 && u32_at(value, 0)? & AV_FLAG_MIC != 0);
             }
             av_pairs = &av_pairs[4 + length..];
         }

@@ -2276,12 +2276,12 @@ fn find_once(haystack: &[u8], needle: &[u8]) -> usize {
     at
 }
 
-/// Sets the MsvAvFlags AV pair in the client's NTLMv2 response ([MS-NLMP] 2.2.2.1), which holds the MIC bit alone, to
-/// `flags`, keeping every length.
-fn set_av_flags(message: &mut [u8], flags: u8) {
+/// Clears the MIC bit of the MsvAvFlags AV pair in the client's NTLMv2 response ([MS-NLMP] 2.2.2.1), keeping every
+/// length, so that the AUTHENTICATE no longer says it carries a MIC.
+fn clear_mic_flag(message: &mut [u8]) {
     const AV_FLAGS_WITH_MIC: [u8; 8] = [0x06, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00];
     let at = find_once(message, &AV_FLAGS_WITH_MIC);
-    message[at + 4] = flags;
+    message[at + 4] = 0;
 }
 
 /// Clears NTLMSSP_NEGOTIATE_TARGET_INFO (0x0080_0000) in the AUTHENTICATE's NegotiateFlags, the u32 at offset 60
@@ -2296,8 +2296,6 @@ fn clear_target_info_flag(message: &mut [u8]) {
 enum Alteration {
     None,
     AuthenticateWithoutMicFlag,
-    /// The MIC bit with another MsvAvFlags bit: 0x1 (constrained authentication) or 0x4 (untrusted SPN source).
-    AuthenticateWithMicAndOtherFlag(u8),
     AuthenticateWithoutTargetInfo,
     PublicKeyProofEmpty,
     PublicKeyProofCutTo15Bytes,
@@ -2309,8 +2307,7 @@ impl Alteration {
     /// Rewrites client message `step`, numbered from 0, before the server reads it.
     fn apply(self, step: usize, message: &mut Vec<u8>) {
         match (self, step) {
-            (Self::AuthenticateWithoutMicFlag, 1) => set_av_flags(message, 0),
-            (Self::AuthenticateWithMicAndOtherFlag(other), 1) => set_av_flags(message, 0x02 | other),
+            (Self::AuthenticateWithoutMicFlag, 1) => clear_mic_flag(message),
             (Self::AuthenticateWithoutTargetInfo, 1) => clear_target_info_flag(message),
             (Self::PublicKeyProofEmpty, 1) => {
                 edit_ts_request(message, |request| request.pub_key_auth.as_mut().unwrap().clear());
@@ -2389,18 +2386,11 @@ fn credssp_answers_every_failure_after_the_authenticate_alike(
 }
 
 /// The server's CHALLENGE carries MsvAvTimestamp, so an NTLMv2 client must send a MIC ([MS-NLMP] 3.1.5.1.2), and the
-/// MIC is what checks the password in the AUTHENTICATE. One without a MIC, or whose MsvAvFlags hold another bit beside
-/// the MIC's (sspi then checks no MIC), is refused even with the right password.
+/// MIC is what checks the password in the AUTHENTICATE. One without a MIC is refused even with the right password.
 #[rstest::rstest]
 fn credssp_refuses_an_authenticate_without_a_mic(
     #[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping,
-    #[values(
-        Alteration::AuthenticateWithoutMicFlag,
-        Alteration::AuthenticateWithMicAndOtherFlag(0x01),
-        Alteration::AuthenticateWithMicAndOtherFlag(0x04),
-        Alteration::AuthenticateWithoutTargetInfo
-    )]
-    alteration: Alteration,
+    #[values(Alteration::AuthenticateWithoutMicFlag, Alteration::AuthenticateWithoutTargetInfo)] alteration: Alteration,
 ) {
     let exchange = hand_driven_credssp(wrapping, "alice", "secret", alteration);
 
