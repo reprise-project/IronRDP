@@ -7381,8 +7381,8 @@ async fn send_error_info(
     }
 }
 
-/// Ends a server-initiated disconnection as [MS-RDPBCGR 1.3.1.4.3] describes, best-effort: `error_info` in a Set
-/// Error Info PDU for a client that opted into it (see [`send_error_info`]), then the MCS Disconnect Provider Ultimatum.
+/// Ends a server-initiated disconnection as [MS-RDPBCGR 1.3.1.4.3] describes, best-effort: `error_info` in a Set Error
+/// Info PDU for a client that opted into it (see [`send_error_info`]), then the MCS Disconnect Provider Ultimatum.
 /// `reason` names the reason in the logs.
 ///
 /// [MS-RDPBCGR 1.3.1.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/43ad66ef-67ac-4034-ad70-8fda54eb5115

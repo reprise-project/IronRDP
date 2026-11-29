@@ -416,7 +416,8 @@ pub trait RdpServerDisplay: Send {
     /// why: the server sends its code in a Set Error Info PDU ([MS-RDPBCGR 2.2.5.1.1]), then an MCS
     /// Disconnect Provider Ultimatum, so a client that did not opt into the PDU still knows that the
     /// server ended the session. With other errors, the client gets no reason and typically reports a
-    /// lost network connection.
+    /// lost network connection, and it may reconnect: return them for a failure that a new connection
+    /// can get past.
     ///
     /// [MS-RDPBCGR 2.2.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>>;
