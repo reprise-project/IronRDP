@@ -29,6 +29,7 @@ use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::connector::credssp::{KdcResolution, KerberosConfig};
 use ironrdp::connector::{self, ClientConnector, Credentials};
 use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::displaycontrol::pdu::DeviceScaleFactor;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
@@ -40,6 +41,7 @@ use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason};
 use ironrdp_core::WriteBuf;
+use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_futures::{FramedWrite, single_sequence_step_read};
 use rgb::AsPixels as _;
 use tap::prelude::*;
@@ -71,6 +73,7 @@ struct SessionBuilderInner {
     pcb: Option<String>,
     vmconnect: Option<String>,
     kdc_proxy_url: Option<String>,
+    entra_assertion_callback: Option<js_sys::Function>,
     client_name: String,
     desktop_size: DesktopSize,
 
@@ -96,11 +99,21 @@ struct SessionBuilderInner {
     printer_driver_name: Option<String>,
 
     use_display_control: bool,
+    audio_playback_callback: Option<js_sys::Function>,
+    camera_callback: Option<js_sys::Function>,
+    camera_name: Option<String>,
+    camera_h264: bool,
     enable_credssp: bool,
     enable_standard_rdp_security: bool,
     enable_server_pointer: bool,
     legacy_graphics: bool,
     outbound_message_size_limit: Option<usize>,
+    performance_flags: Option<PerformanceFlags>,
+    desktop_scale_factor: Option<u32>,
+    color_depth: Option<u32>,
+    monitor_layout: Option<MonitorLayout>,
+    monitor_layout_callback: Option<js_sys::Function>,
+    keyboard_layout: u32,
 }
 
 impl Default for SessionBuilderInner {
@@ -116,6 +129,7 @@ impl Default for SessionBuilderInner {
             pcb: None,
             vmconnect: None,
             kdc_proxy_url: None,
+            entra_assertion_callback: None,
             client_name: "ironrdp-web".to_owned(),
             desktop_size: DesktopSize {
                 width: DEFAULT_WIDTH,
@@ -142,11 +156,21 @@ impl Default for SessionBuilderInner {
             printer_driver_name: None,
 
             use_display_control: false,
+            audio_playback_callback: None,
+            camera_callback: None,
+            camera_name: None,
+            camera_h264: false,
             enable_credssp: true,
             enable_standard_rdp_security: false,
             enable_server_pointer: true,
             legacy_graphics: false,
             outbound_message_size_limit: None,
+            performance_flags: None,
+            desktop_scale_factor: None,
+            color_depth: None,
+            monitor_layout: None,
+            monitor_layout_callback: None,
+            keyboard_layout: 0,
         }
     }
 }
@@ -290,7 +314,26 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             |pcb: String| { self.0.borrow_mut().pcb = Some(pcb) };
             |vmconnect: String| { self.0.borrow_mut().vmconnect = Some(vmconnect) };
             |kdc_proxy_url: String| { self.0.borrow_mut().kdc_proxy_url = Some(kdc_proxy_url) };
+            |entra_assertion: JsValue| {
+                // A function signing the RDP assertion (see entra::perform_entra_auth); anything else leaves
+                // Microsoft Entra ID sign-in off.
+                self.0.borrow_mut().entra_assertion_callback = entra_assertion.dyn_into::<js_sys::Function>().ok();
+            };
             |display_control: bool| { self.0.borrow_mut().use_display_control = display_control };
+            |audio_playback: JsValue| {
+                // A function receiving the audio (see audio::to_js); anything else turns playback off.
+                self.0.borrow_mut().audio_playback_callback = audio_playback.dyn_into::<js_sys::Function>().ok();
+            };
+            |camera: JsValue| {
+                // A function told when to capture (see camera::to_js); anything else turns the camera off.
+                self.0.borrow_mut().camera_callback = camera.dyn_into::<js_sys::Function>().ok();
+            };
+            |camera_name: String| {
+                if !camera_name.is_empty() {
+                    self.0.borrow_mut().camera_name = Some(camera_name);
+                }
+            };
+            |camera_h264: bool| { self.0.borrow_mut().camera_h264 = camera_h264 };
             |enable_credssp: bool| { self.0.borrow_mut().enable_credssp = enable_credssp };
             |enable_standard_rdp_security: bool| {
                 self.0.borrow_mut().enable_standard_rdp_security = enable_standard_rdp_security;
@@ -306,6 +349,73 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                     0 // Fallback to no limit for invalid values.
                 };
                 self.0.borrow_mut().outbound_message_size_limit = if limit > 0 { Some(limit) } else { None };
+            };
+            |performance_flags: f64| {
+                if performance_flags.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&performance_flags) {
+                    #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let bits = performance_flags as u32;
+                    self.0.borrow_mut().performance_flags = Some(PerformanceFlags::from_bits_truncate(bits));
+                } else {
+                    warn!(performance_flags, "Invalid performance flags; ignored");
+                }
+            };
+            |desktop_scale_factor: f64| {
+                // MS-RDPBCGR 2.2.1.3.2: the server ignores a desktop scale factor outside 100 to 500.
+                if desktop_scale_factor.fract() == 0.0 && (100.0..=500.0).contains(&desktop_scale_factor) {
+                    #[expect(
+                        clippy::as_conversions,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "the integral scale factor is validated in 100..=500"
+                    )]
+                    let factor = desktop_scale_factor as u32;
+                    self.0.borrow_mut().desktop_scale_factor = Some(factor);
+                } else {
+                    warn!(desktop_scale_factor, "Invalid desktop scale factor; ignored");
+                }
+            };
+            |color_depth: f64| {
+                if [15.0, 16.0, 24.0, 32.0].contains(&color_depth) {
+                    #[expect(
+                        clippy::as_conversions,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "the color depth is validated against the supported values"
+                    )]
+                    let depth = color_depth as u32;
+                    self.0.borrow_mut().color_depth = Some(depth);
+                } else {
+                    warn!(color_depth, "Unsupported color depth; ignored");
+                }
+            };
+            |monitor_layout: JsValue| {
+                if let Some(layout) = parse_monitor_layout(&monitor_layout) {
+                    self.0.borrow_mut().monitor_layout = Some(layout);
+                } else {
+                    warn!("Invalid monitor layout; ignored");
+                }
+            };
+            |monitor_layout_callback: JsValue| {
+                self.0.borrow_mut().monitor_layout_callback = monitor_layout_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |client_name: String| {
+                if !client_name.is_empty() {
+                    self.0.borrow_mut().client_name = client_name;
+                }
+            };
+            |keyboard_layout: f64| {
+                if keyboard_layout.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&keyboard_layout) {
+                    #[expect(
+                        clippy::as_conversions,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "the integral layout is validated in the u32 range"
+                    )]
+                    let layout = keyboard_layout as u32;
+                    self.0.borrow_mut().keyboard_layout = layout;
+                } else {
+                    warn!(keyboard_layout, "Invalid keyboard layout; ignored");
+                }
             };
             // File transfer callbacks - protocol-specific, routed through extension()
             // rather than dedicated trait methods to keep iron-remote-desktop protocol-agnostic.
@@ -372,6 +482,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         self.clone()
     }
 
+    #[expect(deprecated, reason = "audio playback is still driven through the legacy field")]
     async fn connect(&self) -> Result<Self::Session, Self::Error> {
         let (
             username,
@@ -384,6 +495,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             pcb,
             vmconnect,
             kdc_proxy_url,
+            entra_assertion_callback,
             client_name,
             desktop_size,
             render_canvas,
@@ -412,10 +524,21 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             let inner = self.0.borrow();
 
             websocket_protocols = inner.websocket_protocols.clone().map_err(anyhow::Error::msg)?;
-            username = inner.username.clone().context("username missing")?;
+            entra_assertion_callback = inner.entra_assertion_callback.clone();
+            // With Microsoft Entra ID sign-in the server takes the user from the access token.
+            let credentials_optional = entra_assertion_callback.is_some();
+            username = inner
+                .username
+                .clone()
+                .or_else(|| credentials_optional.then(String::new))
+                .context("username missing")?;
             destination = inner.destination.clone().context("destination missing")?;
             server_domain = inner.server_domain.clone();
-            password = inner.password.clone().context("password missing")?;
+            password = inner
+                .password
+                .clone()
+                .or_else(|| credentials_optional.then(String::new))
+                .context("password missing")?;
             proxy_address = inner.proxy_address.clone().context("proxy_address missing")?;
             auth_token = inner.auth_token.clone().context("auth_token missing")?;
             pcb = inner.pcb.clone();
@@ -464,6 +587,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             return Err(anyhow::Error::msg("standard RDP security and VMConnect are mutually exclusive").into());
         }
 
+        if entra_assertion_callback.is_some() && (security.enable_standard_rdp_security || vmconnect.is_some()) {
+            return Err(
+                anyhow::Error::msg("Microsoft Entra ID sign-in excludes standard RDP security and VMConnect").into(),
+            );
+        }
+
         info!("Connect to RDP host");
 
         let mut config = build_config(
@@ -476,8 +605,34 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             security,
         );
 
+        // Audio playback (RDPSND) when a callback takes the audio.
+        let audio_playback_callback = self.0.borrow().audio_playback_callback.clone();
+        config.enable_audio_playback = audio_playback_callback.is_some();
+
         let enable_server_pointer = self.0.borrow().enable_server_pointer;
         config.enable_server_pointer = enable_server_pointer;
+        config.keyboard_layout = self.0.borrow().keyboard_layout;
+
+        if let Some(performance_flags) = self.0.borrow().performance_flags {
+            config.performance_flags = performance_flags;
+        }
+
+        if let Some(factor) = self.0.borrow().desktop_scale_factor {
+            config.desktop_scale_factor = factor;
+            config.device_scale_factor = Some(DeviceScaleFactor::from_desktop_scale_factor(factor).value());
+        }
+        if let (Some(depth), Some(bitmap)) = (self.0.borrow().color_depth, config.bitmap.as_mut()) {
+            bitmap.color_depth = depth;
+        }
+
+        let monitor_layout = self.0.borrow().monitor_layout.clone();
+        let monitor_layout_callback = self.0.borrow().monitor_layout_callback.clone();
+        if let Some(layout) = monitor_layout {
+            config.desktop_size = layout.desktop_size;
+            config.monitor_layout = Some(ironrdp::pdu::gcc::ClientMonitorData {
+                monitors: layout.monitors,
+            });
+        }
 
         let (input_events_tx, input_events_rx) = mpsc::unbounded();
 
@@ -557,6 +712,21 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
         let use_display_control = self.0.borrow().use_display_control;
 
+        // Camera redirection (RDPECAM) when a callback takes the capture requests.
+        let camera_callback = self.0.borrow().camera_callback.clone();
+        let camera = camera_callback.as_ref().map(|_| crate::camera::CameraSink::default());
+        let camera_channels = camera
+            .as_ref()
+            .map(|sink| {
+                crate::camera::channels(
+                    input_events_tx.clone(),
+                    sink.clone(),
+                    self.0.borrow().camera_name.clone(),
+                    self.0.borrow().camera_h264,
+                )
+            })
+            .transpose()?;
+
         let (connection_result, ws) = connect(ConnectParams {
             ws,
             config,
@@ -565,6 +735,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             pcb,
             vmconnect,
             kdc_proxy_url,
+            entra_assertion_callback,
             clipboard_backend: clipboard.as_ref().map(|clip| clip.backend()),
             printer_backend,
             printer_device_id,
@@ -572,6 +743,11 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             printer_driver_name,
             computer_name: client_name.clone(),
             use_display_control,
+            audio_backend: audio_playback_callback
+                .is_some()
+                .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
+            camera_channels,
+            legacy_graphics,
         })
         .await?;
 
@@ -592,6 +768,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             render_canvas,
             set_cursor_style_callback,
             set_cursor_style_callback_context,
+            audio_playback_callback,
+            camera_callback,
+            camera,
+            monitor_layout_callback,
 
             input_events_rx: RefCell::new(Some(input_events_rx)),
             rdp_reader: RefCell::new(Some(rdp_reader)),
@@ -600,6 +780,99 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             printer: RefCell::new(Some(printer)),
         })
     }
+}
+
+#[derive(Clone)]
+struct MonitorLayout {
+    monitors: Vec<ironrdp::pdu::gcc::Monitor>,
+    desktop_size: connector::DesktopSize,
+}
+
+/// Parses the [Client Monitor Data] fields left, top, right, bottom and flags for each monitor.
+///
+/// [Client Monitor Data]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
+fn parse_monitor_layout(value: &JsValue) -> Option<MonitorLayout> {
+    if value.is_null() || value.is_undefined() {
+        return None;
+    }
+
+    const MONITOR_FIELDS: usize = 5;
+    const MAX_MONITOR_VALUES: usize = MONITOR_FIELDS * ironrdp::pdu::gcc::MONITOR_COUNT_MAX;
+    let values = js_sys::try_iter(value)
+        .ok()??
+        .take(MAX_MONITOR_VALUES + 1)
+        .map(|v| v.ok()?.as_f64())
+        .collect::<Option<Vec<f64>>>()?;
+    if values.is_empty() || values.len() % MONITOR_FIELDS != 0 || MAX_MONITOR_VALUES < values.len() {
+        return None;
+    }
+    let int = |v: f64| -> Option<i32> {
+        if v.fract() != 0.0 || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&v) {
+            return None;
+        }
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "the integral value is within the i32 range"
+        )]
+        Some(v as i32)
+    };
+    let flags = |v: f64| -> Option<u32> {
+        if v.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&v) {
+            return None;
+        }
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the integral value is within the u32 range"
+        )]
+        Some(v as u32)
+    };
+    let monitors = values
+        .chunks_exact(MONITOR_FIELDS)
+        .map(|m| {
+            Some(ironrdp::pdu::gcc::Monitor {
+                left: int(m[0])?,
+                top: int(m[1])?,
+                right: int(m[2])?,
+                bottom: int(m[3])?,
+                flags: ironrdp::pdu::gcc::MonitorFlags::from_bits_retain(flags(m[4])?),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    let mut has_primary = false;
+    for monitor in &monitors {
+        if !(monitor.left <= monitor.right && monitor.top <= monitor.bottom) {
+            return None;
+        }
+        if monitor.flags.contains(ironrdp::pdu::gcc::MonitorFlags::PRIMARY) {
+            if has_primary || monitor.left != 0 || monitor.top != 0 {
+                return None;
+            }
+            has_primary = true;
+        }
+        left = left.min(monitor.left);
+        top = top.min(monitor.top);
+        right = right.max(monitor.right);
+        bottom = bottom.max(monitor.bottom);
+    }
+
+    let width = i64::from(right).checked_sub(i64::from(left))?.checked_add(1)?;
+    let height = i64::from(bottom).checked_sub(i64::from(top))?.checked_add(1)?;
+    if !has_primary || !(200..=32_766).contains(&width) || !(200..=32_766).contains(&height) {
+        return None;
+    }
+
+    Some(MonitorLayout {
+        monitors,
+        desktop_size: connector::DesktopSize {
+            width: u16::try_from(width).ok()?,
+            height: u16::try_from(height).ok()?,
+        },
+    })
 }
 
 pub(crate) type FastPathInputEvents = smallvec::SmallVec<[FastPathInputEvent; 2]>;
@@ -611,6 +884,12 @@ pub(crate) enum RdpInputEvent {
     /// Printer backend → event loop: a print job finished and its bytes are
     /// ready for delivery to JS. See [`crate::printer::PrinterBackendMessage`].
     Printer(crate::printer::PrinterBackendMessage),
+    /// RDPSND backend → event loop: audio for the JS callback. See [`crate::audio::AudioMessage`].
+    Audio(crate::audio::AudioMessage),
+    /// Camera backend → event loop: a capture request for the JS callback. See [`crate::camera::CameraMessage`].
+    Camera(crate::camera::CameraMessage),
+    /// Camera backend → event loop: device channel PDUs for the server, already encoded.
+    CameraUplink(crate::camera::CameraUplink),
     FastPath(FastPathInputEvents),
     Resize {
         width: u32,
@@ -640,6 +919,11 @@ pub(crate) struct Session {
     render_canvas: HtmlCanvasElement,
     set_cursor_style_callback: js_sys::Function,
     set_cursor_style_callback_context: JsValue,
+    audio_playback_callback: Option<js_sys::Function>,
+    camera_callback: Option<js_sys::Function>,
+    /// Takes the frames JS pushes with `camera_sample`, when the camera is on.
+    camera: Option<crate::camera::CameraSink>,
+    monitor_layout_callback: Option<js_sys::Function>,
 
     // Consumed when `run` is called
     input_events_rx: RefCell<Option<mpsc::UnboundedReceiver<RdpInputEvent>>>,
@@ -650,6 +934,32 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// The camera's frame sink, when the `camera` extension turned the camera on.
+    fn camera(&self) -> Result<&crate::camera::CameraSink, IronError> {
+        self.camera
+            .as_ref()
+            .ok_or_else(|| IronError::from(anyhow::Error::msg("camera is not enabled")))
+    }
+    // UNTESTED: The callback receives layouts from a live server.
+    // Server interoperability failures can leave the application's monitor geometry stale.
+    // When changing these paths, verify activation, reactivation and layout changes with a server.
+    fn report_monitor_layout(&self, monitors: &[ironrdp::pdu::gcc::Monitor]) {
+        let Some(callback) = &self.monitor_layout_callback else {
+            return;
+        };
+        let values = js_sys::Array::new();
+        for monitor in monitors {
+            values.push(&JsValue::from(monitor.left));
+            values.push(&JsValue::from(monitor.top));
+            values.push(&JsValue::from(monitor.right));
+            values.push(&JsValue::from(monitor.bottom));
+            values.push(&JsValue::from(monitor.flags.bits()));
+        }
+        if let Err(error) = callback.call1(&JsValue::NULL, &values) {
+            warn!(?error, "Monitor layout callback failed");
+        }
+    }
+
     fn h_send_inputs(&self, inputs: smallvec::SmallVec<[FastPathInputEvent; 2]>) -> Result<(), IronError> {
         if !inputs.is_empty() {
             trace!("Inputs: {inputs:?}");
@@ -714,6 +1024,10 @@ impl iron_remote_desktop::Session for Session {
             .take()
             .expect("run called only once");
 
+        if let Some(layout) = &connection_result.monitor_layout {
+            self.report_monitor_layout(&layout.monitors);
+        }
+
         let mut clipboard = self.clipboard.borrow_mut().take().expect("run called only once");
         let mut wasm_printer = self.printer.borrow_mut().take().expect("run called only once");
 
@@ -740,8 +1054,7 @@ impl iron_remote_desktop::Session for Session {
             connection_result.desktop_size.width,
             connection_result.desktop_size.height,
         );
-
-        let mut requested_resize = None;
+        let mut framebuffer_size = (image.width(), image.height());
 
         // Reused across frames so per-region extraction doesn't allocate on every draw.
         let mut draw_buffer = WriteBuf::new();
@@ -922,10 +1235,6 @@ impl iron_remote_desktop::Session for Session {
                                 warn!("Resize event ignored: width or height is zero");
                                 Vec::new()
                             } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
-                                let width = NonZeroU32::new(width).expect("width is guaranteed to be non-zero due to the prior check");
-                                let height = NonZeroU32::new(height).expect("height is guaranteed to be non-zero due to the prior check");
-
-                                requested_resize = Some((width, height));
                                 vec![ActiveStageOutput::ResponseFrame(response_frame?)]
                             } else {
                                 debug!("Resize event ignored");
@@ -943,6 +1252,25 @@ impl iron_remote_desktop::Session for Session {
                                 warn!("Printer event received, but no printer is configured");
                             }
                             Vec::new()
+                        }
+                        RdpInputEvent::Audio(message) => {
+                            if let Some(callback) = &self.audio_playback_callback {
+                                if let Err(error) = callback.call1(&JsValue::NULL, &crate::audio::to_js(message)) {
+                                    warn!(?error, "Audio playback callback failed");
+                                }
+                            }
+                            Vec::new()
+                        }
+                        RdpInputEvent::Camera(message) => {
+                            if let Some(callback) = &self.camera_callback {
+                                if let Err(error) = callback.call1(&JsValue::NULL, &crate::camera::to_js(message)) {
+                                    warn!(?error, "Camera callback failed");
+                                }
+                            }
+                            Vec::new()
+                        }
+                        RdpInputEvent::CameraUplink(uplink) => {
+                            vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
                         }
                         RdpInputEvent::TerminateSession => {
                             active_stage.graceful_shutdown()
@@ -972,6 +1300,13 @@ impl iron_remote_desktop::Session for Session {
                     }
                 }
             };
+
+            // UNTESTED: HTML canvas dimensions stay synchronized with `image` after an EGFX
+            // `ResetGraphics` PDU updates `DecodedImage` without a `DeactivateAll` sequence,
+            // so `gui.draw` never blits post-reset regions onto stale canvas bounds; only the
+            // size decision (`canvas_resize`) is unit-tested, not the loop placement.
+            // Check dynamic resize against an EGFX-capable server when changing this loop.
+            sync_canvas(&mut gui, &image, &mut framebuffer_size)?;
 
             for out in outputs {
                 match out {
@@ -1006,24 +1341,21 @@ impl iron_remote_desktop::Session for Session {
                         //
                         // Therefore, we need to scale the cursor sprite down to 32x32 if it is
                         // bigger than that.
-                        const MAX_CURSOR_SIZE: u16 = 32;
-                        // INVARIANT: 0 < scale <= 1.0
-                        // INVARIANT: pointer.width * scale <= MAX_CURSOR_SIZE
-                        // INVARIANT: pointer.height * scale <= MAX_CURSOR_SIZE
-                        let scale = if pointer.width >= pointer.height && pointer.width > MAX_CURSOR_SIZE {
-                            Some(f64::from(MAX_CURSOR_SIZE) / f64::from(pointer.width))
-                        } else if pointer.height > MAX_CURSOR_SIZE {
-                            Some(f64::from(MAX_CURSOR_SIZE) / f64::from(pointer.height))
-                        } else {
-                            None
-                        };
+                        // Its transparent margin is cut off first, so that only what shows is scaled, if anything.
+                        // UNTESTED: the size, hotspot and pixels below all come from the cropped pointer.
+                        // Mixing in the original's would misplace the hotspot or shrink the arrow again.
+                        // When changing this code, check that the shadowed `pointer` still covers all three.
+                        let cropped = crate::cursor::crop_transparent(&pointer);
+                        let pointer = cropped.as_ref().unwrap_or(&pointer);
+                        let scaled = crate::cursor::scaled_to_fit(pointer);
 
-                        let (png_width, png_height, hotspot_x, hotspot_y, rgba_buffer) = if let Some(scale) = scale {
-                            // Per invariants: Following conversions will never saturate.
-                            let scaled_width = f64_to_u16_saturating_cast(f64::from(pointer.width) * scale);
-                            let scaled_height = f64_to_u16_saturating_cast(f64::from(pointer.height) * scale);
-                            let hotspot_x = f64_to_u16_saturating_cast(f64::from(pointer.hotspot_x) * scale);
-                            let hotspot_y = f64_to_u16_saturating_cast(f64::from(pointer.hotspot_y) * scale);
+                        let (png_width, png_height, hotspot_x, hotspot_y, rgba_buffer) = if let Some(scaled) = scaled {
+                            let crate::cursor::Scaled {
+                                width: scaled_width,
+                                height: scaled_height,
+                                hotspot_x,
+                                hotspot_y,
+                            } = scaled;
 
                             // Per invariants: scaled_width * scaled_height * 4 <= 32 * 32 * 4 < usize::MAX
                             #[expect(clippy::arithmetic_side_effects)]
@@ -1087,10 +1419,8 @@ impl iron_remote_desktop::Session for Session {
                         })?;
                     }
                     ActiveStageOutput::MonitorLayout(monitors) => {
-                        debug!(
-                            monitor_count = monitors.len(),
-                            "Received remote monitor layout without multi-monitor support"
-                        );
+                        debug!(monitor_count = monitors.len(), "Received remote monitor layout");
+                        self.report_monitor_layout(&monitors);
                     }
                     ActiveStageOutput::WindowingOrders(_) | ActiveStageOutput::WindowSurfaceUpdates(_) => {
                         // RemoteApp windows are not meaningful to the protocol-agnostic web component.
@@ -1099,13 +1429,6 @@ impl iron_remote_desktop::Session for Session {
                         // Execute the Deactivation-Reactivation Sequence:
                         // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
                         debug!("Received Server Deactivate All PDU, executing Deactivation-Reactivation Sequence");
-
-                        // We need to perform resize after receiving the Deactivate All PDU, because there may be frames
-                        // with the previous dimensions arriving between the resize request and this message.
-                        if let Some((width, height)) = requested_resize {
-                            gui.resize(width, height);
-                            requested_resize = None;
-                        }
 
                         let mut connection_activation = activation_factory.create();
                         let mut buf = WriteBuf::new();
@@ -1131,11 +1454,15 @@ impl iron_remote_desktop::Session for Session {
                             } = connection_activation.connection_activation_state()
                             {
                                 debug!("Deactivation-Reactivation Sequence completed");
+                                if let Some(layout) = connection_activation.monitor_layout() {
+                                    self.report_monitor_layout(&layout.monitors);
+                                }
                                 // Release the previous framebuffer first so the probe and the new allocation do not
                                 // compete with it for linear memory.
                                 drop(image);
                                 ensure_framebuffer_allocatable(desktop_size)?;
                                 image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+                                sync_canvas(&mut gui, &image, &mut framebuffer_size)?;
                                 if !active_stage.reactivate(
                                     connection_activation.io_channel_id(),
                                     connection_activation.user_channel_id(),
@@ -1342,6 +1669,17 @@ impl iron_remote_desktop::Session for Session {
 
                 return Ok(JsValue::NULL);
             };
+            |camera_sample: JsValue| {
+                let camera = self.camera()?;
+                let sample = camera_sample
+                    .dyn_into::<js_sys::Uint8Array>()
+                    .map_err(|_| IronError::from(anyhow::Error::msg("camera_sample expects a Uint8Array")))?;
+                return Ok(JsValue::from_bool(camera.push(sample.to_vec())));
+            };
+            |camera_wanted: JsValue| {
+                drop(camera_wanted);
+                return Ok(JsValue::from(self.camera()?.wanted()));
+            };
         }
 
         Err(
@@ -1523,6 +1861,10 @@ fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronEr
     Ok(file_list)
 }
 
+#[expect(
+    deprecated,
+    reason = "a `Config` literal must name every field, including the deprecated one"
+)]
 fn build_config(
     username: String,
     password: String,
@@ -1533,6 +1875,8 @@ fn build_config(
     security: SecurityConfig,
 ) -> connector::Config {
     // Win7-class servers need 32-bpp lossless bitmaps and no advertised codecs.
+    // The 16-bpp lossy configuration carries the whole session only when the server does not
+    // negotiate the EGFX pipeline, so it stays the WAN-friendly default.
     let bitmap = if legacy_graphics {
         connector::BitmapConfig {
             color_depth: 32,
@@ -1584,10 +1928,11 @@ fn build_config(
         autologon: false,
         enable_audio_playback: false,
         enable_audio_capture: false,
+        audio_playback_mode: None,
         request_data: None,
         pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: !legacy_graphics,
         rdp_version: ironrdp::pdu::gcc::RdpVersion::V5_PLUS,
         performance_flags: PerformanceFlags::default(),
         desktop_scale_factor: 0,
@@ -1652,6 +1997,7 @@ struct ConnectParams {
     pcb: Option<String>,
     vmconnect: Option<String>,
     kdc_proxy_url: Option<String>,
+    entra_assertion_callback: Option<js_sys::Function>,
     clipboard_backend: Option<WasmClipboardBackend>,
     printer_backend: Option<WasmPrinterBackend>,
     printer_device_id: u32,
@@ -1661,6 +2007,9 @@ struct ConnectParams {
     /// `computer_name` when constructing the `Rdpdr` processor.
     computer_name: String,
     use_display_control: bool,
+    audio_backend: Option<crate::audio::WasmAudioBackend>,
+    camera_channels: Option<crate::camera::CameraChannels>,
+    legacy_graphics: bool,
 }
 
 fn default_printer_driver_name() -> String {
@@ -1695,6 +2044,52 @@ fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
         .and_then(|major| major.parse().ok())
 }
 
+struct NoopGraphicsPipelineHandler;
+impl GraphicsPipelineHandler for NoopGraphicsPipelineHandler {}
+
+fn attach_audio_and_printer_channels(
+    connector: &mut ClientConnector,
+    audio_backend: Option<crate::audio::WasmAudioBackend>,
+    printer_backend: Option<WasmPrinterBackend>,
+    printer_device_id: u32,
+    printer_name: String,
+    printer_driver_name: String,
+    computer_name: String,
+) {
+    // UNTESTED: Live Windows/GNOME servers must deliver PCM to the registered callback.
+    // Channel tests cover local advertisement and negotiation; play a remote sound in the
+    // browser when changing this setup to check server interoperability and callback delivery.
+    let audio = audio_backend.is_some();
+    if let Some(audio_backend) = audio_backend {
+        connector.attach_static_channel(Rdpsnd::new(Box::new(audio_backend)));
+        // Windows servers require RDPDR to be advertised before sending RDPSND traffic
+        // (MS-RDPEA Appendix A<1>); without a printer, advertise it without any devices.
+        // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/deaaab30-d4d6-473e-ac56-3f76c4f6fb24#Appendix_A_1
+        if printer_backend.is_none() {
+            connector.attach_static_channel(Rdpdr::new(
+                Box::new(ironrdp::rdpdr::NoopRdpdrBackend),
+                computer_name.clone(),
+            ));
+        }
+    }
+
+    if let Some(printer_backend) = printer_backend {
+        // Windows servers only speak on RDPDR when RDPSND is advertised too
+        // (MS-RDPEFS Appendix A<1>). Without audio playback, the no-op RDPSND
+        // processor satisfies that channel dependency.
+        if !audio {
+            connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+        }
+        connector.attach_static_channel(
+            Rdpdr::new(Box::new(printer_backend), computer_name).with_printer_driver(
+                printer_device_id,
+                printer_name,
+                printer_driver_name,
+            ),
+        );
+    }
+}
+
 async fn connect(
     ConnectParams {
         ws,
@@ -1704,6 +2099,7 @@ async fn connect(
         pcb,
         vmconnect,
         kdc_proxy_url,
+        entra_assertion_callback,
         clipboard_backend,
         printer_backend,
         printer_device_id,
@@ -1711,6 +2107,9 @@ async fn connect(
         printer_driver_name,
         computer_name,
         use_display_control,
+        audio_backend,
+        camera_channels,
+        legacy_graphics,
     }: ConnectParams,
 ) -> Result<(connector::ConnectionResult, WebSocket), IronError> {
     let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
@@ -1720,29 +2119,40 @@ async fn connect(
 
     let mut connector = ClientConnector::new(config, dummy_client_addr);
 
+    if entra_assertion_callback.is_some() {
+        connector = connector.with_entra_auth();
+    }
+
     if let Some(clipboard_backend) = clipboard_backend {
         connector.attach_static_channel(CliprdrClient::new(Box::new(clipboard_backend)));
     }
 
-    if let Some(printer_backend) = printer_backend {
-        // Windows servers only speak on RDPDR when RDPSND is advertised too
-        // (MS-RDPEFS Appendix A<1>). We do not play audio in the web client,
-        // but the no-op RDPSND processor satisfies that channel dependency.
-        connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
-        connector.attach_static_channel(
-            Rdpdr::new(Box::new(printer_backend), computer_name).with_printer_driver(
-                printer_device_id,
-                printer_name,
-                printer_driver_name,
-            ),
-        );
-    }
+    attach_audio_and_printer_channels(
+        &mut connector,
+        audio_backend,
+        printer_backend,
+        printer_device_id,
+        printer_name,
+        printer_driver_name,
+        computer_name,
+    );
 
-    if use_display_control {
-        connector.attach_static_channel(
-            DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
-        );
+    let mut dynamic_channels = DrdynvcClient::new();
+    if !legacy_graphics {
+        dynamic_channels = dynamic_channels.with_dynamic_channel(GraphicsPipelineClient::new(
+            Box::new(NoopGraphicsPipelineHandler),
+            // The browser build has no H.264 decoder, so the pipeline filters out the AVC
+            // capability sets and falls back to non-AVC V8.
+            None,
+        ));
     }
+    if use_display_control {
+        dynamic_channels = dynamic_channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    }
+    if let Some((enumeration, device)) = camera_channels {
+        dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
+    }
+    connector.attach_static_channel(dynamic_channels);
 
     let kerberos_config = url::Url::parse(kdc_proxy_url.unwrap_or_default().as_str())
         .ok()
@@ -1769,6 +2179,10 @@ async fn connect(
         },
     )
     .await?;
+
+    if let Some(sign_assertion) = &entra_assertion_callback {
+        crate::entra::perform_entra_auth(&mut framed, &mut connector, sign_assertion).await?;
+    }
 
     let connection_result = ironrdp_futures::connect_finalize(
         upgraded,
@@ -2035,9 +2449,29 @@ fn ensure_framebuffer_allocatable(desktop_size: connector::DesktopSize) -> anyho
     Ok(())
 }
 
-#[expect(clippy::as_conversions, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-fn f64_to_u16_saturating_cast(value: f64) -> u16 {
-    value as u16
+/// Returns the canvas dimensions to apply when the graphics output changed size since it was
+/// last tracked, or `None` while the size is unchanged.
+fn canvas_resize(
+    framebuffer_size: (u16, u16),
+    output_size: (u16, u16),
+) -> anyhow::Result<Option<(NonZeroU32, NonZeroU32)>> {
+    if output_size == framebuffer_size {
+        return Ok(None);
+    }
+    let width = NonZeroU32::new(u32::from(output_size.0)).context("graphics output width is zero")?;
+    let height = NonZeroU32::new(u32::from(output_size.1)).context("graphics output height is zero")?;
+    Ok(Some((width, height)))
+}
+
+/// Resizes the canvas to match the `DecodedImage`, keeping the canvas bounds equal to the image
+/// dimensions so `gui.draw` never blits onto a stale backing store.
+fn sync_canvas(gui: &mut Canvas, image: &DecodedImage, framebuffer_size: &mut (u16, u16)) -> anyhow::Result<()> {
+    let output_size = (image.width(), image.height());
+    if let Some((width, height)) = canvas_resize(*framebuffer_size, output_size)? {
+        gui.resize(width, height);
+        *framebuffer_size = output_size;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2060,7 +2494,7 @@ mod tests {
         ironrdp_futures::LocalFuturesFramed::new_with_leftover(Cursor::new(Vec::new()), BytesMut::from(response))
     }
 
-    fn connector_config(security: SecurityConfig) -> connector::Config {
+    fn connector_config(legacy_graphics: bool, security: SecurityConfig) -> connector::Config {
         build_config(
             String::new(),
             String::new(),
@@ -2070,7 +2504,7 @@ mod tests {
                 width: DEFAULT_WIDTH,
                 height: DEFAULT_HEIGHT,
             },
-            false,
+            legacy_graphics,
             security,
         )
     }
@@ -2103,6 +2537,127 @@ mod tests {
             vmconnect: None,
             kerberos_config: None,
         }
+    }
+
+    fn audio_test_connector(audio: bool, printer: bool) -> ClientConnector {
+        let (tx, _rx) = mpsc::unbounded();
+        let mut connector = ClientConnector::new(
+            connector_config(
+                false,
+                SecurityConfig {
+                    enable_credssp: true,
+                    enable_standard_rdp_security: false,
+                },
+            ),
+            core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899)),
+        );
+        attach_audio_and_printer_channels(
+            &mut connector,
+            audio.then(|| crate::audio::WasmAudioBackend::new(tx.clone())),
+            printer.then(|| WasmPrinterBackend::new(crate::printer::WasmPrinterMessageProxy::new(tx.clone()))),
+            7,
+            "Test printer".to_owned(),
+            DEFAULT_PRINTER_DRIVER_NAME.to_owned(),
+            "ironrdp-web-test".to_owned(),
+        );
+        connector
+    }
+
+    fn assert_audio_and_device_channels(connector: &ClientConnector) {
+        let channels: Vec<_> = connector
+            .static_channels
+            .values()
+            .map(|channel| channel.channel_name())
+            .collect();
+        assert_eq!(channels.len(), 2, "unexpected channels: {channels:?}");
+        assert!(channels.contains(&Rdpsnd::NAME), "missing RDPSND: {channels:?}");
+        assert!(channels.contains(&Rdpdr::NAME), "missing RDPDR: {channels:?}");
+    }
+
+    fn audio_test_format() -> ironrdp::rdpsnd::pdu::AudioFormat {
+        ironrdp::rdpsnd::pdu::AudioFormat {
+            format: ironrdp::rdpsnd::pdu::WaveFormat::PCM,
+            n_channels: 2,
+            n_samples_per_sec: 48_000,
+            n_avg_bytes_per_sec: 192_000,
+            n_block_align: 4,
+            bits_per_sample: 16,
+            data: None,
+        }
+    }
+
+    fn negotiate_audio_formats(connector: &mut ClientConnector) -> Vec<ironrdp::rdpsnd::pdu::AudioFormat> {
+        use ironrdp::rdpsnd::pdu;
+        use ironrdp_core::{decode, encode_vec};
+        use ironrdp_svc::SvcProcessor as _;
+
+        let rdpsnd = connector
+            .get_static_channel_processor_mut::<Rdpsnd>()
+            .expect("RDPSND attached");
+        let response = rdpsnd
+            .process(
+                &encode_vec(&pdu::ServerAudioOutputPdu::AudioFormat(pdu::ServerAudioFormatPdu {
+                    version: pdu::Version::V8,
+                    formats: vec![audio_test_format()],
+                }))
+                .expect("encode server formats"),
+            )
+            .expect("negotiate audio formats");
+        let encoded = response[0].encode_unframed_pdu().expect("encode client formats");
+        let pdu::ClientAudioOutputPdu::AudioFormat(reply) = decode(&encoded).expect("decode client formats") else {
+            panic!("expected client audio formats");
+        };
+        reply.formats
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn no_audio_or_printer_attaches_neither_channel() {
+        // oracle: mutant attaching redirection channels when both features are disabled.
+        let connector = audio_test_connector(false, false);
+        assert_eq!(connector.static_channels.values().count(), 0);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn audio_only_attaches_device_less_rdpdr() {
+        // oracle: spec MS-RDPEA Appendix A<1> requires RDPDR advertisement for Windows audio.
+        // oracle: mutant replacing the playback backend with a no-op or enabling a printer.
+        let mut connector = audio_test_connector(true, false);
+        assert_audio_and_device_channels(&connector);
+        let rdpdr = connector
+            .get_static_channel_processor::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(rdpdr.downcast_backend::<ironrdp::rdpdr::NoopRdpdrBackend>().is_some());
+        assert_eq!(negotiate_audio_formats(&mut connector), [audio_test_format()]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn printer_only_attaches_noop_audio() {
+        // oracle: spec MS-RDPEFS Appendix A<1> requires RDPSND advertisement for Windows RDPDR.
+        // oracle: mutant enabling playback without its callback or discarding the printer backend.
+        let mut connector = audio_test_connector(false, true);
+        assert_audio_and_device_channels(&connector);
+        let rdpdr = connector
+            .get_static_channel_processor::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(rdpdr.downcast_backend::<WasmPrinterBackend>().is_some());
+        assert_eq!(negotiate_audio_formats(&mut connector), []);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn audio_and_printer_channels_preserve_both_backends() {
+        // oracle: spec MS-RDPEA and MS-RDPEFS Appendix A<1> require both channel advertisements.
+        // oracle: mutant replacing playback with the printer's no-op RDPSND or discarding the printer.
+        let mut connector = audio_test_connector(true, true);
+        assert_audio_and_device_channels(&connector);
+        let rdpdr = connector
+            .get_static_channel_processor::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(rdpdr.downcast_backend::<WasmPrinterBackend>().is_some());
+        assert_eq!(negotiate_audio_formats(&mut connector), [audio_test_format()]);
     }
 
     #[test]
@@ -2152,10 +2707,13 @@ mod tests {
             ("credssp disabled", false, false, true, false),
             ("standard RDP security", true, true, false, false),
         ] {
-            let config = connector_config(SecurityConfig {
-                enable_credssp,
-                enable_standard_rdp_security,
-            });
+            let config = connector_config(
+                false,
+                SecurityConfig {
+                    enable_credssp,
+                    enable_standard_rdp_security,
+                },
+            );
 
             assert_eq!(config.enable_tls, expected_tls, "{case}");
             assert_eq!(config.enable_credssp, expected_credssp, "{case}");
@@ -2163,14 +2721,78 @@ mod tests {
     }
 
     #[test]
+    fn graphics_config_tracks_legacy_graphics() {
+        // The expected values pin the contract agreed for this change: legacy_graphics keeps
+        // the pre-EGFX behavior as a compatibility escape hatch, and the WAN-friendly 16-bpp
+        // lossy bitmap configuration carries the session when the server does not negotiate
+        // the EGFX pipeline.
+        for (case, legacy_graphics, gfx_protocol, color_depth, lossy_compression, codecs_empty) in [
+            ("modern servers get the EGFX pipeline", false, true, 16, true, false),
+            (
+                "legacy graphics keeps the pre-EGFX behavior",
+                true,
+                false,
+                32,
+                false,
+                true,
+            ),
+        ] {
+            let config = connector_config(
+                legacy_graphics,
+                SecurityConfig {
+                    enable_credssp: true,
+                    enable_standard_rdp_security: false,
+                },
+            );
+            let bitmap = config.bitmap.expect("bitmap config is always set");
+
+            assert_eq!(config.support_dyn_vc_gfx_protocol, gfx_protocol, "{case}");
+            assert_eq!(bitmap.color_depth, color_depth, "{case}");
+            assert_eq!(bitmap.lossy_compression, lossy_compression, "{case}");
+            assert_eq!(bitmap.codecs.0.is_empty(), codecs_empty, "{case}");
+        }
+    }
+
+    #[test]
+    fn canvas_resize_reports_unchanged_output_size() {
+        let resized = canvas_resize((1280, 720), (1280, 720)).expect("an unchanged size is not an error");
+
+        assert_eq!(resized, None);
+    }
+
+    #[test]
+    fn canvas_resize_returns_the_new_dimensions() {
+        // An EGFX ResetGraphics PDU resizes the output without a DeactivateAll sequence.
+        let resized = canvas_resize((1280, 720), (1920, 1080)).expect("a non-zero size is not an error");
+
+        assert_eq!(
+            resized,
+            Some((
+                NonZeroU32::new(1920).expect("test dimensions are non-zero"),
+                NonZeroU32::new(1080).expect("test dimensions are non-zero"),
+            ))
+        );
+    }
+
+    #[test]
+    fn canvas_resize_rejects_a_zero_sized_output() {
+        // A zero-sized canvas cannot be drawn to, so the resize must fail the session instead.
+        assert!(canvas_resize((1280, 720), (0, 1080)).is_err());
+        assert!(canvas_resize((1280, 720), (1920, 0)).is_err());
+    }
+
+    #[test]
     fn standard_rdp_security_accepts_empty_rdcleanpath_certificate_chain() {
         let response = rdcleanpath_response(ironrdp::pdu::nego::SecurityProtocol::empty());
         let mut framed = rdcleanpath_framed(&response);
         let mut connector = ClientConnector::new(
-            connector_config(SecurityConfig {
-                enable_credssp: false,
-                enable_standard_rdp_security: true,
-            }),
+            connector_config(
+                false,
+                SecurityConfig {
+                    enable_credssp: false,
+                    enable_standard_rdp_security: true,
+                },
+            ),
             core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899)),
         );
         let mut network_client = WasmNetworkClient;
@@ -2220,10 +2842,13 @@ mod tests {
         let response = rdcleanpath_response(ironrdp::pdu::nego::SecurityProtocol::SSL);
         let mut framed = rdcleanpath_framed(&response);
         let mut connector = ClientConnector::new(
-            connector_config(SecurityConfig {
-                enable_credssp: false,
-                enable_standard_rdp_security: false,
-            }),
+            connector_config(
+                false,
+                SecurityConfig {
+                    enable_credssp: false,
+                    enable_standard_rdp_security: false,
+                },
+            ),
             core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899)),
         );
         let mut network_client = WasmNetworkClient;
@@ -2265,10 +2890,13 @@ mod tests {
         .expect("encode RDCleanPath error");
         let mut framed = rdcleanpath_framed(&response);
         let mut connector = ClientConnector::new(
-            connector_config(SecurityConfig {
-                enable_credssp: false,
-                enable_standard_rdp_security: false,
-            }),
+            connector_config(
+                false,
+                SecurityConfig {
+                    enable_credssp: false,
+                    enable_standard_rdp_security: false,
+                },
+            ),
             core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899)),
         );
         let mut network_client = WasmNetworkClient;
@@ -2643,4 +3271,19 @@ mod tests {
             _ => panic!("Expected correct flags conversion"),
         }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn the_camera_h264_extension_sets_the_flag() {
+        // oracle: mutant the extension name `cameraH264` sends not matched
+        use iron_remote_desktop::SessionBuilder as _;
+
+        let builder = SessionBuilder::create().extension(Extension::create("camera_h264".to_owned(), JsValue::TRUE));
+
+        assert!(builder.0.borrow().camera_h264);
+    }
 }
+
+#[cfg(test)]
+#[path = "monitor_layout_tests.rs"]
+mod monitor_layout_tests;

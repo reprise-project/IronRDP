@@ -146,6 +146,17 @@ pub enum DynamicStaticChannelAttachError {
     DuplicateChannelName,
 }
 
+/// Network measurements reported by the server during connection setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkCharacteristics {
+    /// Lowest detected RTT in milliseconds, when the server reported it.
+    pub base_rtt_ms: Option<u32>,
+    /// Current bandwidth in kilobits per second, when the server reported it.
+    pub bandwidth_kbps: Option<u32>,
+    /// Current average RTT in milliseconds.
+    pub average_rtt_ms: u32,
+}
+
 #[derive(Debug)]
 pub struct ConnectionResult {
     pub io_channel_id: u16,
@@ -178,6 +189,8 @@ pub struct ConnectionResult {
     pub window_support_level: Option<WindowSupportLevel>,
     /// The monitor layout reported by the server during connection finalization.
     pub monitor_layout: Option<rdp::finalization_messages::MonitorLayoutPdu>,
+    /// The latest network characteristics reported before connection activation.
+    pub network_characteristics: Option<NetworkCharacteristics>,
     /// Factory for producing connection activation sequences.
     ///
     /// Used to drive the [Deactivation-Reactivation Sequence] when a Server Deactivate All PDU is
@@ -187,6 +200,14 @@ pub struct ConnectionResult {
     pub activation_factory: ConnectionActivationFactory,
     /// The bulk compression type that was negotiated, if any.
     pub compression_type: Option<rdp::client_info::CompressionType>,
+    /// The RDP version the server announced in its Server Core Data
+    /// ([MS-RDPBCGR] 2.2.1.4.2).
+    ///
+    /// Servers that announce an old version may ignore newer client settings;
+    /// for example xrdp announces RDP 5 and does not apply the desktop scale factor.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/379a020e-9925-4b4f-98f3-7d634e10b411
+    pub server_rdp_version: gcc::RdpVersion,
 }
 
 impl ConnectionResult {
@@ -424,6 +445,8 @@ pub struct ClientConnector {
     /// advertised `SOFTSYNC_TCP_TO_UDP`, so the outcome reported back depends on
     /// what both peers advertised.
     pub server_multitransport_flags: Option<gcc::MultiTransportFlags>,
+    /// RDP version from the server's Server Core Data, once received.
+    pub server_rdp_version: Option<gcc::RdpVersion>,
     /// Auto-reconnect cookie from a previous session, when reconnecting.
     ///
     /// Set via [`ClientConnector::with_auto_reconnect_cookie`].
@@ -442,6 +465,8 @@ pub struct ClientConnector {
     /// Only accumulated while a window is open, since a total with no interval to
     /// divide it by is not a measurement of anything.
     connect_time_bw_bytes: u32,
+    /// Latest network characteristics reported during connection negotiation.
+    network_characteristics: Option<NetworkCharacteristics>,
     remote_guard: bool,
     remote_guard_ready: bool,
     // None disables NTLM; Some(None) binds it to the configured identity.
@@ -467,10 +492,12 @@ impl ClientConnector {
             response_flags: nego::ResponseFlags::empty(),
             entra_auth: false,
             server_multitransport_flags: None,
+            server_rdp_version: None,
             auto_reconnect_cookie: None,
             redirection_password_cookie: None,
             connect_time_bw_started_at: None,
             connect_time_bw_bytes: 0,
+            network_characteristics: None,
             remote_guard: false,
             remote_guard_ready: false,
             #[cfg(feature = "remote-guard")]
@@ -611,6 +638,17 @@ impl ClientConnector {
             .values()
             .filter(|channel| channel.channel_name() == name)
             .count()
+    }
+
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_respond_to_connect_time_autodetect(
+        &mut self,
+        request: rdp::autodetect::AutoDetectRequest,
+    ) -> ConnectorResult<Option<NetworkCharacteristics>> {
+        let mut output = WriteBuf::default();
+        self.respond_to_connect_time_autodetect(request, None, 1004, 1003, &mut output)?;
+        Ok(self.network_characteristics)
     }
 
     pub fn remote_guard_enabled(&self) -> bool {
@@ -1274,6 +1312,22 @@ impl ClientConnector {
                 let written = encode_send_data_request(user_channel_id, message_channel_id, &response, output)?;
                 Written::from_size(written)
             }
+            AutoDetectRequest::NetworkCharacteristicsResult {
+                base_rtt_ms,
+                bandwidth_kbps,
+                average_rtt_ms,
+                ..
+            } => {
+                // [MS-RDPBCGR] 2.2.14.1.5 makes baseRTT and bandwidth optional in each result.
+                // A result without one keeps the value reported before, and averageRTT is in every result.
+                let previous = self.network_characteristics;
+                self.network_characteristics = Some(NetworkCharacteristics {
+                    base_rtt_ms: base_rtt_ms.or_else(|| previous.and_then(|network| network.base_rtt_ms)),
+                    bandwidth_kbps: bandwidth_kbps.or_else(|| previous.and_then(|network| network.bandwidth_kbps)),
+                    average_rtt_ms,
+                });
+                Ok(Written::Nothing)
+            }
             // A Stop reaching here with any other requestType means a nonconformant
             // server. [MS-RDPBCGR] 2.2.14.1.4 scopes 0x0429-via-Auto-Detect-Request-PDU
             // to after the RDP Connection Sequence has completed, so during connect-time
@@ -1294,9 +1348,8 @@ impl ClientConnector {
                 );
                 Ok(Written::Nothing)
             }
-            // The Network Characteristics Result is informational; nothing to send.
-            //
-            // This also catches the continuous-detection Bandwidth Measure Start,
+            // Other request types are informational or belong to continuous detection.
+            // In particular, this catches the continuous-detection Bandwidth Measure Start,
             // answered on a multitransport channel under a different procedure.
             // Reaching it here means a server started continuous detection before the
             // connection sequence completed (Windows Server 2022 does, during
@@ -1703,6 +1756,8 @@ impl Sequence for ClientConnector {
                     .as_ref()
                     .map(|data| data.flags);
 
+                self.server_rdp_version = Some(server_gcc_blocks.core.version);
+
                 let static_channel_ids = server_gcc_blocks.network.channel_ids;
                 let io_channel_id = server_gcc_blocks.network.io_channel;
 
@@ -2052,6 +2107,10 @@ impl Sequence for ClientConnector {
                                 return Err(general_err!("invalid static channel chunk size"));
                             }
 
+                            let server_rdp_version = self
+                                .server_rdp_version
+                                .ok_or_else(|| general_err!("no Server Core Data before finalization"))?;
+
                             ClientConnectorState::Connected {
                                 result: ConnectionResult {
                                     io_channel_id: connection_activation.io_channel_id(),
@@ -2067,6 +2126,7 @@ impl Sequence for ClientConnector {
                                     suppress_output_support,
                                     window_support_level,
                                     monitor_layout: connection_activation.monitor_layout(),
+                                    network_characteristics: self.network_characteristics.take(),
                                     activation_factory: ConnectionActivationFactory::new(
                                         self.config.clone(),
                                         connection_activation.io_channel_id(),
@@ -2074,6 +2134,7 @@ impl Sequence for ClientConnector {
                                     )
                                     .with_multitransport_soft_sync(self.soft_sync_negotiated()),
                                     compression_type: self.config.compression_type,
+                                    server_rdp_version,
                                 },
                             }
                         }
@@ -2316,8 +2377,13 @@ fn create_client_info_pdu(
         flags |= ClientInfoFlags::PASSWORD_IS_SC_PIN;
     }
 
-    if !config.enable_audio_playback {
-        flags |= ClientInfoFlags::NO_AUDIO_PLAYBACK;
+    // Remote console audio is always sent together with INFO_NOAUDIOPLAYBACK, as other clients do.
+    match config.audio_playback_mode() {
+        crate::AudioPlaybackMode::Client => {}
+        crate::AudioPlaybackMode::Server => {
+            flags |= ClientInfoFlags::NO_AUDIO_PLAYBACK | ClientInfoFlags::REMOTE_CONSOLE_AUDIO;
+        }
+        crate::AudioPlaybackMode::Disabled => flags |= ClientInfoFlags::NO_AUDIO_PLAYBACK,
     }
 
     if config.enable_audio_capture {
@@ -2402,61 +2468,19 @@ mod tests {
     use ironrdp_pdu::{gcc, nego};
 
     use super::{create_client_info_pdu, create_gcc_blocks};
-    use crate::{Config, Credentials, DesktopSize};
+    use crate::{AudioPlaybackMode, Config, Credentials, DesktopSize};
 
     #[test]
     fn remote_application_client_info_uses_rail_launch_data() {
-        let config = Config {
-            desktop_size: DesktopSize {
-                width: 1024,
-                height: 768,
-            },
-            monitor_layout: None,
-            desktop_scale_factor: 0,
-            desktop_physical_size: None,
-            desktop_orientation: None,
-            device_scale_factor: None,
-            monitor_extended_layout: None,
-            relative_mouse_input: false,
-            enable_tls: true,
-            enable_credssp: false,
-            enable_standard_rdp_security: false,
-            credentials: Credentials::UsernamePassword {
-                username: "test".into(),
-                password: "test".into(),
-            },
-            domain: None,
-            client_build: 0,
-            client_name: "test".into(),
-            keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
-            keyboard_subtype: 0,
-            keyboard_functional_keys_count: 12,
-            keyboard_layout: 0,
-            connection_type: gcc::ConnectionType::Lan,
-            ime_file_name: String::new(),
-            bitmap: None,
-            dig_product_id: String::new(),
-            client_dir: String::new(),
-            alternate_shell: "app.exe".into(),
-            work_dir: "C:\\apps".into(),
-            remote_application_mode: true,
-            rail_support_level: RailSupportLevel::SUPPORTED,
-            platform: MajorPlatformType::UNIX,
-            hardware_id: None,
-            request_data: None,
-            autologon: false,
-            enable_audio_playback: false,
-            enable_audio_capture: false,
-            performance_flags: Default::default(),
-            license_cache: None,
-            timezone_info: Default::default(),
-            compression_type: None,
-            enable_server_pointer: false,
-            pointer_software_rendering: false,
-            multitransport_flags: None,
-            support_dyn_vc_gfx_protocol: false,
-            rdp_version: gcc::RdpVersion::V5_PLUS,
+        let mut config = test_config();
+        config.desktop_size = DesktopSize {
+            width: 1024,
+            height: 768,
         };
+        config.alternate_shell = "app.exe".into();
+        config.work_dir = "C:\\apps".into();
+        config.remote_application_mode = true;
+        config.rail_support_level = RailSupportLevel::SUPPORTED;
 
         let client_info =
             create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
@@ -2469,57 +2493,13 @@ mod tests {
 
     #[test]
     fn audio_capture_flag_is_set_when_enabled() {
-        let mut config = Config {
-            desktop_size: DesktopSize {
-                width: 1024,
-                height: 768,
-            },
-            monitor_layout: None,
-            desktop_scale_factor: 0,
-            desktop_physical_size: None,
-            desktop_orientation: None,
-            device_scale_factor: None,
-            monitor_extended_layout: None,
-            relative_mouse_input: false,
-            enable_tls: true,
-            enable_credssp: false,
-            enable_standard_rdp_security: false,
-            credentials: Credentials::UsernamePassword {
-                username: "test".into(),
-                password: "test".into(),
-            },
-            domain: None,
-            client_build: 0,
-            client_name: "test".into(),
-            keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
-            keyboard_subtype: 0,
-            keyboard_functional_keys_count: 12,
-            keyboard_layout: 0,
-            connection_type: gcc::ConnectionType::Lan,
-            ime_file_name: String::new(),
-            bitmap: None,
-            dig_product_id: String::new(),
-            client_dir: String::new(),
-            alternate_shell: String::new(),
-            work_dir: String::new(),
-            remote_application_mode: false,
-            rail_support_level: RailSupportLevel::empty(),
-            platform: MajorPlatformType::UNIX,
-            hardware_id: None,
-            request_data: None,
-            autologon: false,
-            enable_audio_playback: true,
-            enable_audio_capture: true,
-            performance_flags: Default::default(),
-            license_cache: None,
-            timezone_info: Default::default(),
-            compression_type: None,
-            enable_server_pointer: false,
-            pointer_software_rendering: false,
-            multitransport_flags: None,
-            support_dyn_vc_gfx_protocol: false,
-            rdp_version: gcc::RdpVersion::V5_PLUS,
+        let mut config = test_config();
+        config.desktop_size = DesktopSize {
+            width: 1024,
+            height: 768,
         };
+        config.audio_playback_mode = Some(AudioPlaybackMode::Client);
+        config.enable_audio_capture = true;
 
         let client_info =
             create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
@@ -2533,6 +2513,10 @@ mod tests {
     }
 
     /// A plain client [`Config`] for tests to change what they look at.
+    #[expect(
+        deprecated,
+        reason = "a `Config` literal must name every field, including the deprecated one"
+    )]
     fn test_config() -> Config {
         Config {
             desktop_size: DesktopSize {
@@ -2575,6 +2559,7 @@ mod tests {
             autologon: false,
             enable_audio_playback: false,
             enable_audio_capture: false,
+            audio_playback_mode: None,
             performance_flags: Default::default(),
             license_cache: None,
             timezone_info: Default::default(),
@@ -2615,66 +2600,34 @@ mod tests {
     }
 
     #[test]
+    fn gcc_blocks_carry_the_configured_keyboard_layout() {
+        // oracle: spec MS-RDPBCGR §2.2.1.3.2
+        let mut config = test_config();
+        config.keyboard_layout = 0x409;
+
+        let blocks = create_gcc_blocks(
+            &config,
+            None,
+            nego::SecurityProtocol::empty(),
+            true,
+            core::iter::empty(),
+        )
+        .expect("valid GCC blocks");
+        assert_eq!(blocks.core.keyboard_layout, 0x409);
+    }
+
+    #[test]
     fn gcc_blocks_advertise_monitor_layout_when_supported() {
-        let mut config = Config {
-            desktop_size: DesktopSize {
-                width: 1_920,
-                height: 1_080,
-            },
-            monitor_layout: Some(gcc::ClientMonitorData {
-                monitors: vec![gcc::Monitor {
-                    left: 0,
-                    top: 0,
-                    right: 1_919,
-                    bottom: 1_079,
-                    flags: gcc::MonitorFlags::PRIMARY,
-                }],
-            }),
-            desktop_scale_factor: 0,
-            desktop_physical_size: None,
-            desktop_orientation: None,
-            device_scale_factor: None,
-            monitor_extended_layout: None,
-            relative_mouse_input: false,
-            enable_tls: true,
-            enable_credssp: false,
-            enable_standard_rdp_security: false,
-            credentials: Credentials::UsernamePassword {
-                username: "test".into(),
-                password: "test".into(),
-            },
-            domain: None,
-            client_build: 0,
-            client_name: "test".into(),
-            keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
-            keyboard_subtype: 0,
-            keyboard_functional_keys_count: 12,
-            keyboard_layout: 0,
-            connection_type: gcc::ConnectionType::Lan,
-            ime_file_name: String::new(),
-            bitmap: None,
-            dig_product_id: String::new(),
-            client_dir: String::new(),
-            alternate_shell: String::new(),
-            work_dir: String::new(),
-            remote_application_mode: false,
-            rail_support_level: RailSupportLevel::empty(),
-            platform: MajorPlatformType::UNIX,
-            hardware_id: None,
-            request_data: None,
-            autologon: false,
-            enable_audio_playback: false,
-            enable_audio_capture: false,
-            performance_flags: Default::default(),
-            license_cache: None,
-            timezone_info: Default::default(),
-            compression_type: None,
-            enable_server_pointer: false,
-            pointer_software_rendering: false,
-            multitransport_flags: None,
-            support_dyn_vc_gfx_protocol: false,
-            rdp_version: gcc::RdpVersion::V5_PLUS,
-        };
+        let mut config = test_config();
+        config.monitor_layout = Some(gcc::ClientMonitorData {
+            monitors: vec![gcc::Monitor {
+                left: 0,
+                top: 0,
+                right: 1_919,
+                bottom: 1_079,
+                flags: gcc::MonitorFlags::PRIMARY,
+            }],
+        });
 
         let blocks = create_gcc_blocks(
             &config,

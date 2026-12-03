@@ -1761,6 +1761,8 @@ dependencies = [
  "ironrdp-dvc-pipe-proxy",
  "ironrdp-rdcleanpath",
  "ironrdp-rdpdr-native",
+ "ironrdp-rdpeai",
+ "ironrdp-rdpsnd-native",
  "ironrdp-vmconnect",
  "sspi",
  "thiserror 2.0.21",
@@ -2672,6 +2674,8 @@ dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "ironrdp-svc",
+ "picky-asn1-der",
+ "picky-krb",
  "rand 0.9.5",
  "sha2 0.10.9",
  "tracing",
@@ -2740,6 +2744,7 @@ dependencies = [
  "libc",
  "md-5 0.10.6",
  "png",
+ "rstest",
  "serde",
  "serde_json",
  "tokio",
@@ -2922,10 +2927,14 @@ dependencies = [
 name = "ironrdp-cliprdr-native"
 version = "0.9.0"
 dependencies = [
+ "block2 0.5.1",
  "ironrdp-cliprdr",
  "ironrdp-cliprdr-format",
  "ironrdp-core 0.3.1",
  "nix 0.31.3",
+ "objc2 0.5.3",
+ "objc2-app-kit",
+ "objc2-foundation 0.2.2",
  "tracing",
  "visibility",
  "wayland-client",
@@ -3228,6 +3237,7 @@ dependencies = [
  "sha1 0.11.0",
  "tap",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -3255,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpadrv"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-dvc",
@@ -3335,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpeci"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-dvc",
@@ -3390,7 +3400,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpemsc"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-dvc",
@@ -3434,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdpetxt"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-dvc",
@@ -3714,6 +3724,7 @@ dependencies = [
  "expect-test",
  "hex",
  "ironrdp-acceptor",
+ "ironrdp-ainput",
  "ironrdp-async",
  "ironrdp-bulk",
  "ironrdp-cfg",
@@ -3750,6 +3761,7 @@ dependencies = [
  "ironrdp-rdpeudp",
  "ironrdp-rdpeusb",
  "ironrdp-rdpevor",
+ "ironrdp-rdpewa",
  "ironrdp-rdpfile",
  "ironrdp-rdpsnd",
  "ironrdp-server",
@@ -3812,11 +3824,13 @@ dependencies = [
  "ironrdp-rdpsnd-native",
  "ironrdp-rpc",
  "ironrdp-server",
+ "ironrdp-session",
  "ironrdp-svc",
  "ironrdp-tls",
  "ironrdp-tokio",
  "ironrdp-viewer",
  "ironrdp-vmconnect",
+ "ironrdp-web-replay",
  "picky",
  "png",
  "proptest",
@@ -3934,10 +3948,12 @@ dependencies = [
  "ironrdp",
  "ironrdp-cliprdr-format",
  "ironrdp-core 0.3.1",
+ "ironrdp-egfx",
  "ironrdp-futures",
  "ironrdp-pdu",
  "ironrdp-propertyset",
  "ironrdp-rdcleanpath",
+ "ironrdp-rdpecam",
  "ironrdp-rdpfile",
  "ironrdp-svc",
  "ironrdp-vmconnect",
@@ -3953,8 +3969,23 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-bindgen-test",
  "web-sys",
  "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "ironrdp-web-replay"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-error 0.2.1",
+ "ironrdp-graphics",
+ "ironrdp-pdu",
+ "ironrdp-session",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -4144,6 +4175,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "libopus_sys"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4297,6 +4334,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5de893c32cde5f383baa4c04c5d6dbdd735cfd4a794b0debdb2bb1b421da5ff4"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "minicov"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4869b6a491569605d66d3952bcdf03df789e5b536e5f0cf7758a7f08a55ae24d"
+dependencies = [
+ "cc",
+ "walkdir",
 ]
 
 [[package]]
@@ -4550,6 +4597,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]
@@ -7664,6 +7712,45 @@ checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "wasm-bindgen-test"
+version = "0.3.79"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae7499dfd45780a0a91d7ee6bb9ac51970a4479a41a89da443fdda5a39547d42"
+dependencies = [
+ "async-trait",
+ "cast",
+ "js-sys",
+ "libm",
+ "minicov",
+ "nu-ansi-term",
+ "num-traits",
+ "oorandom",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test-macro",
+ "wasm-bindgen-test-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-test-macro"
+version = "0.3.79"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b84b5ac638bfb168196a1a461fcc8f46a294a18b1b6be52133b4e0db122cc9f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "wasm-bindgen-test-shared"
+version = "0.2.129"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f692aa943ccd88363733b77063f32cfed5bc6cbea8e6e8b251b302f881606fe"
 
 [[package]]
 name = "wayland-backend"
