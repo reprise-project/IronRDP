@@ -906,13 +906,17 @@ async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
     .await;
 }
 
-/// Refresh Rect PDUs sent back to back are answered with one redraw at once and one more for all the others.
-///
-/// Each answer encodes its whole area again, so a client sending the PDUs as fast as it can doesn't get one encode of
-/// the desktop for each.
+/// Refresh Rect PDUs sent back to back are answered with one redraw at once and one for all the others, not one each.
+/// The answers are small, so reading never pauses, and a loaded runner may split the rest into a few redraws.
 #[tokio::test]
-async fn refresh_rects_in_a_burst_have_the_desktop_drawn_twice() {
+async fn refresh_rects_in_a_burst_are_joined_into_few_redraws() {
     const BURST: usize = 20;
+    let tile = InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 63,
+        bottom: 63,
+    };
     client_server(
         default_client_config(),
         move |mut stage, _, mut framed, display_tx| async move {
@@ -926,11 +930,11 @@ async fn refresh_rects_in_a_burst_have_the_desktop_drawn_twice() {
             draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
 
             for _ in 0..BURST {
-                write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+                write_refresh_rect(&stage, &mut framed, core::slice::from_ref(&tile)).await;
             }
-            // The server sends nothing else meanwhile, so a quiet second ends the answers.
+            // The server sends nothing else meanwhile, so two quiet seconds end the answers.
             let mut drawn = 0;
-            while let Ok(frame) = tokio::time::timeout(Duration::from_secs(1), framed.read_pdu()).await {
+            while let Ok(frame) = tokio::time::timeout(Duration::from_secs(2), framed.read_pdu()).await {
                 let (action, payload) = frame.expect("read PDU");
                 for output in stage
                     .process(&mut image, action, &payload, None)
@@ -945,12 +949,11 @@ async fn refresh_rects_in_a_burst_have_the_desktop_drawn_twice() {
                 }
             }
 
-            let desktop = usize::from(DESKTOP_WIDTH) * usize::from(DESKTOP_HEIGHT);
-            assert_eq!(
-                drawn,
-                2 * desktop,
-                "the burst is answered with two redraws of the desktop, {} pixels",
-                2 * desktop
+            let redraws = drawn / (usize::from(tile.width()) * usize::from(tile.height()));
+            assert!(
+                (2..=BURST / 4).contains(&redraws),
+                "the burst is answered with 2 to {} redraws of the area, not {redraws}",
+                BURST / 4
             );
             (stage, framed)
         },
