@@ -45,10 +45,6 @@ pub(crate) struct Processor {
     /// Whether the client advertised `SUPPORT_HEART_BEAT_PDU` in its GCC
     /// Client Core Data.
     client_supports_heartbeat: bool,
-    /// Whether the client advertised `SUPPORT_ERR_INFO_PDU` in its GCC Client
-    /// Core Data. MS-RDPBCGR 3.3.5.7.1 forbids sending it a Server Set Error
-    /// Info PDU unless it did.
-    client_supports_errinfo: bool,
     /// Auto-detect state, present when the server has auto-detect enabled.
     ///
     /// Probes in flight, RTT samples and the session-lifetime lowest RTT all
@@ -112,8 +108,6 @@ impl Processor {
             message_channel_id,
             client_supports_heartbeat: client_early_capability_flags
                 .contains(ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU),
-            client_supports_errinfo: client_early_capability_flags
-                .contains(ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU),
             autodetect: autodetect.then(AutoDetectManager::new),
             soft_sync_negotiated,
             udp_migration_allowed: soft_sync_negotiated && multitransport_response_success == Some(true),
@@ -369,19 +363,14 @@ impl Processor {
         self.encode_share_data_with_source(pdu, self.user_channel_id)
     }
 
-    /// Encodes a Server Set Error Info PDU carrying `error_info`.
+    /// Encodes a Server Set Error Info PDU carrying `error_info`, `pduSource` 0 ([MS-RDPBCGR 2.2.5.1.1]).
     ///
-    /// Returns `None` for a client that did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU, which must not
-    /// be sent the PDU ([MS-RDPBCGR 3.3.5.7.1]). `pduSource` is 0 ([MS-RDPBCGR 2.2.5.1.1]).
+    /// Every client gets it, including one that left RNS_UD_CS_SUPPORT_ERRINFO_PDU off, as FreeRDP 3 does by default.
     ///
     /// [MS-RDPBCGR 2.2.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
-    /// [MS-RDPBCGR 3.3.5.7.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/e895ef8f-829a-4166-ad29-7d64d200c136
-    pub(crate) fn encode_error_info(&self, error_info: ErrorInfo) -> ServerSessionResult<Option<Vec<u8>>> {
-        if !self.client_supports_errinfo {
-            return Ok(None);
-        }
+    pub(crate) fn encode_error_info(&self, error_info: ErrorInfo) -> ServerSessionResult<Vec<u8>> {
         let pdu = ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(error_info));
-        self.encode_share_data_with_source(pdu, 0).map(Some)
+        self.encode_share_data_with_source(pdu, 0)
     }
 
     /// Encodes a Server Redirection PDU ([MS-RDPBCGR] 2.2.13.3.1).
