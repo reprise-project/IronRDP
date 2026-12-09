@@ -32,7 +32,7 @@ use ironrdp_error::ResultExt as _;
 use ironrdp_pdu::PduError;
 use ironrdp_pdu::codecs::rfx::Quant;
 use ironrdp_pdu::gcc::ChannelName;
-use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, CmdFlags, Codec, CodecProperty, EntropyBits, GeneralExtraFlags,
     LargePointerSupportFlags, RemoteFxContainer,
@@ -2417,6 +2417,7 @@ struct ConnectionDriver {
     /// Whether graphics pipeline messages went out since the encoder was last told, which leaves the desktop it
     /// keeps older than what the client may show.
     pipeline_drew: bool,
+    bitmap_redraws: BitmapRedraws,
 }
 
 impl ConnectionDriver {
@@ -2435,6 +2436,7 @@ impl ConnectionDriver {
             auto_reconnect_issued: false,
             pending_logon_notification: None,
             pipeline_drew: false,
+            bitmap_redraws: BitmapRedraws::default(),
         }
     }
 
@@ -5689,6 +5691,7 @@ impl RdpServer {
                     interval.reset();
                 }
             }
+            let redraw_due = conn.bitmap_redraws.due();
             let mut replies = false;
             let result = tokio::select! {
                 // Wakes the loop when the queue drains or the replies fall to
@@ -5848,6 +5851,15 @@ impl RdpServer {
                 }
                 _ = cliprdr_interval.tick() => {
                     ConnectionIteration::outputs(conn.drive_cliprdr_timeouts()?.into_iter().collect())
+                }
+                () = async {
+                    match redraw_due {
+                        Some(due) => tokio::time::sleep_until(due.into()).await,
+                        None => core::future::pending().await,
+                    }
+                }, if queue_idle => {
+                    let outputs = conn.bitmap_redraws.take_pending().map(ServerActiveStageOutput::Redraw);
+                    ConnectionIteration::outputs(outputs.into_iter().collect())
                 }
             };
             let output_writer = if replies { &mut reply_writer } else { &mut writer };
@@ -6446,7 +6458,10 @@ impl RdpServer {
                             encoder.mark_framebuffer_outdated();
                         }
                         if !has_surface && encoder.can_redraw() {
-                            Self::write_encoded_updates(writer, &mut Vec::new(), encoder.redraw(&area)).await?;
+                            if let Some(area) = conn.bitmap_redraws.admit(area, Instant::now()) {
+                                Self::write_encoded_updates(writer, &mut Vec::new(), encoder.redraw(&area)).await?;
+                                conn.bitmap_redraws.drawn(Instant::now());
+                            }
                             continue;
                         }
                         // What the display sends again mustn't be compared with the kept desktop and filtered out.
@@ -6951,6 +6966,56 @@ async fn send_access_denied(acceptor: &Acceptor, writer: &mut impl FramedWrite) 
 /// the queue without limit.
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 const MAX_QUEUED_REPLY_BYTES: usize = 1024 * 1024;
+
+/// The least time from the end of one redraw the encoder sends from its kept desktop, to answer Refresh Rect PDUs,
+/// to the start of the next.
+///
+/// Each redraw encodes its whole area again, so without a gap a client sending the PDUs as fast as it reads the
+/// answers keeps the encoder busy redrawing the desktop.
+const BITMAP_REDRAW_GAP: Duration = Duration::from_millis(300);
+
+/// Spaces the redraws the encoder sends from its kept desktop by [`BITMAP_REDRAW_GAP`].
+///
+/// A request after a quiet gap is drawn at once.
+/// Requests inside the gap are joined into one area, drawn when the gap ends.
+#[derive(Debug, Default)]
+struct BitmapRedraws {
+    /// When the last redraw was written.
+    last: Option<Instant>,
+    pending: Option<InclusiveRectangle>,
+}
+
+impl BitmapRedraws {
+    /// Returns the area to draw now, `area` joined with any pending one, or `None` when it waits for the gap's end.
+    /// A returned area is drawn and then reported with [`Self::drawn`].
+    fn admit(&mut self, area: InclusiveRectangle, now: Instant) -> Option<InclusiveRectangle> {
+        let area = match self.pending.take() {
+            Some(pending) => InclusiveRectangle::union_all(&[pending, area]),
+            None => area,
+        };
+        if self.last.is_some_and(|last| now < last + BITMAP_REDRAW_GAP) {
+            self.pending = Some(area);
+            return None;
+        }
+        Some(area)
+    }
+
+    fn drawn(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
+    /// When the pending area is due, if there is one.
+    fn due(&self) -> Option<Instant> {
+        self.pending
+            .as_ref()
+            .and(self.last)
+            .map(|last| last + BITMAP_REDRAW_GAP)
+    }
+
+    fn take_pending(&mut self) -> Option<InclusiveRectangle> {
+        self.pending.take()
+    }
+}
 
 /// Outbound PDUs of one client loop, in the order they were queued.
 #[derive(Default)]
@@ -8561,6 +8626,48 @@ mod tests {
     use ironrdp_svc::SvcServerProcessor;
 
     use super::*;
+
+    fn rect(left: u16, top: u16, right: u16, bottom: u16) -> InclusiveRectangle {
+        InclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn bitmap_redraws_inside_the_gap_are_joined_and_due_at_its_end() {
+        let start = Instant::now();
+        let mut redraws = BitmapRedraws::default();
+        assert_eq!(redraws.admit(rect(0, 0, 9, 9), start), Some(rect(0, 0, 9, 9)));
+        redraws.drawn(start);
+        assert_eq!(redraws.due(), None);
+
+        let inside = start + BITMAP_REDRAW_GAP / 2;
+        assert_eq!(redraws.admit(rect(20, 20, 29, 29), inside), None);
+        assert_eq!(redraws.admit(rect(40, 0, 49, 9), inside), None);
+        assert_eq!(redraws.due(), Some(start + BITMAP_REDRAW_GAP));
+
+        let pending = redraws.take_pending().expect("the requests inside the gap wait");
+        let end = start + BITMAP_REDRAW_GAP;
+        assert_eq!(redraws.admit(pending, end), Some(rect(20, 0, 49, 29)));
+        assert_eq!(redraws.due(), None);
+    }
+
+    #[test]
+    fn a_bitmap_redraw_after_the_gap_takes_a_pending_area_along() {
+        let start = Instant::now();
+        let mut redraws = BitmapRedraws::default();
+        redraws.admit(rect(0, 0, 9, 9), start);
+        redraws.drawn(start);
+        assert_eq!(redraws.admit(rect(20, 20, 29, 29), start + BITMAP_REDRAW_GAP / 2), None);
+        assert_eq!(
+            redraws.admit(rect(0, 0, 4, 4), start + BITMAP_REDRAW_GAP * 2),
+            Some(rect(0, 0, 29, 29))
+        );
+        assert_eq!(redraws.due(), None);
+    }
 
     struct AdvancedInputRecorder(Arc<AtomicBool>);
 

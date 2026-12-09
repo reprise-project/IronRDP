@@ -903,6 +903,58 @@ async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
     .await;
 }
 
+/// Refresh Rect PDUs sent back to back are answered with one redraw at once and one more for all the others.
+///
+/// Each answer encodes its whole area again, so a client sending the PDUs as fast as it can doesn't get one encode of
+/// the desktop for each.
+#[tokio::test]
+async fn refresh_rects_in_a_burst_have_the_desktop_drawn_twice() {
+    const BURST: usize = 20;
+    client_server(
+        default_client_config(),
+        move |mut stage, _, mut framed, display_tx| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+
+            for _ in 0..BURST {
+                write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+            }
+            // The server sends nothing else meanwhile, so a quiet second ends the answers.
+            let mut drawn = 0;
+            while let Ok(frame) = tokio::time::timeout(Duration::from_secs(1), framed.read_pdu()).await {
+                let (action, payload) = frame.expect("read PDU");
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    if let ActiveStageOutput::ResponseFrame(frame) = &output {
+                        framed.write_all(frame).await.expect("write response frame");
+                    }
+                    if let ActiveStageOutput::GraphicsUpdate(region) = output {
+                        drawn += usize::from(region.width()) * usize::from(region.height());
+                    }
+                }
+            }
+
+            let desktop = usize::from(DESKTOP_WIDTH) * usize::from(DESKTOP_HEIGHT);
+            assert_eq!(
+                drawn,
+                2 * desktop,
+                "the burst is answered with two redraws of the desktop, {} pixels",
+                2 * desktop
+            );
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
 /// Before the display has sent a whole frame, the server has no desktop to redraw from, so it sends nothing itself and
 /// asks the display.
 // oracle: mutant the server taking a smaller update for the desktop it redraws from, or dropping the request
