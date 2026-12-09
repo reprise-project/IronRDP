@@ -14,29 +14,27 @@ use super::{IO_CHANNEL_ID, USER_CHANNEL_ID, builder};
 const ERROR_INFO: ErrorInfo =
     ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::DisconnectedByOtherconnection);
 
-/// A client that did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU is not sent a Set Error Info PDU.
-// oracle: spec MS-RDPBCGR §3.3.5.7.1
+/// A client that left RNS_UD_CS_SUPPORT_ERRINFO_PDU off, as FreeRDP 3 does by default, is still told the code.
 #[test]
-fn a_client_that_does_not_support_error_info_gets_none() {
+fn a_client_without_error_info_support_still_gets_the_code() {
     let stage = builder(Default::default()).build();
 
-    assert_eq!(stage.encode_error_info(ERROR_INFO).expect("encode"), None);
+    assert_error_info(&stage.encode_error_info(ERROR_INFO).expect("encode"));
 }
 
 /// A client that set RNS_UD_CS_SUPPORT_ERRINFO_PDU gets the code in a Share Data PDU whose pduSource is zero.
-// oracle: spec MS-RDPBCGR §2.2.5.1.1 requires pduSource to be zero for TS_SET_ERROR_INFO_PDU, and §3.3.5.7.1
+// oracle: spec MS-RDPBCGR §2.2.5.1.1 requires pduSource to be zero for TS_SET_ERROR_INFO_PDU
 #[test]
 fn a_client_that_supports_error_info_gets_the_code_from_pdu_source_zero() {
     let mut builder = builder(Default::default());
     builder.client_early_capability_flags = ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU;
     let stage = builder.build();
 
-    let bytes = stage
-        .encode_error_info(ERROR_INFO)
-        .expect("encode")
-        .expect("the client supports the PDU");
+    assert_error_info(&stage.encode_error_info(ERROR_INFO).expect("encode"));
+}
 
-    let indication = decode::<X224<SendDataIndication<'_>>>(&bytes)
+fn assert_error_info(bytes: &[u8]) {
+    let indication = decode::<X224<SendDataIndication<'_>>>(bytes)
         .expect("an MCS Send Data Indication")
         .0;
     assert_eq!(indication.initiator_id, USER_CHANNEL_ID);
