@@ -245,12 +245,11 @@ impl ServerActiveStage {
         self.x224_processor.encode_share_data(pdu)
     }
 
-    /// Encodes a Server Set Error Info PDU ([MS-RDPBCGR] 2.2.5.1.1).
-    ///
-    /// Returns `None` for a client that did not opt into it ([MS-RDPBCGR] 3.3.5.7.1).
+    /// Encodes a Server Set Error Info PDU ([MS-RDPBCGR] 2.2.5.1.1), for every client whatever its
+    /// RNS_UD_CS_SUPPORT_ERRINFO_PDU flag says.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
-    pub fn encode_error_info(&self, error_info: ErrorInfo) -> ServerSessionResult<Option<Vec<u8>>> {
+    pub fn encode_error_info(&self, error_info: ErrorInfo) -> ServerSessionResult<Vec<u8>> {
         self.x224_processor.encode_error_info(error_info)
     }
 
