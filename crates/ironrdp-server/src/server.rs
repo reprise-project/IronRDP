@@ -5854,7 +5854,7 @@ impl RdpServer {
                 }
                 () = async {
                     match redraw_due {
-                        Some(due) => tokio::time::sleep_until(due.into()).await,
+                        Some(due) => tokio::time::sleep_until(due).await,
                         None => core::future::pending().await,
                     }
                 }, if queue_idle => {
@@ -6458,9 +6458,9 @@ impl RdpServer {
                             encoder.mark_framebuffer_outdated();
                         }
                         if !has_surface && encoder.can_redraw() {
-                            if let Some(area) = conn.bitmap_redraws.admit(area, Instant::now()) {
+                            if let Some(area) = conn.bitmap_redraws.admit(area, tokio::time::Instant::now()) {
                                 Self::write_encoded_updates(writer, &mut Vec::new(), encoder.redraw(&area)).await?;
-                                conn.bitmap_redraws.drawn(Instant::now());
+                                conn.bitmap_redraws.drawn(tokio::time::Instant::now());
                             }
                             continue;
                         }
@@ -6494,6 +6494,9 @@ impl RdpServer {
                 ServerActiveStageOutput::AdvancedInputOpened => self.handler.lock().await.advanced_input_opened(),
                 ServerActiveStageOutput::DisplayLayout(layout) => self.display.lock().await.request_layout(layout),
                 ServerActiveStageOutput::DisplaySuppressed(suppressed) => {
+                    if suppressed {
+                        conn.bitmap_redraws.take_pending();
+                    }
                     conn.display.display_suppressed.store(suppressed, Ordering::Relaxed);
                 }
                 ServerActiveStageOutput::AutoDetect(measurement) => conn.display.autodetect.publish(measurement),
@@ -6967,28 +6970,23 @@ async fn send_access_denied(acceptor: &Acceptor, writer: &mut impl FramedWrite) 
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 const MAX_QUEUED_REPLY_BYTES: usize = 1024 * 1024;
 
-/// The least time from the end of one redraw the encoder sends from its kept desktop, to answer Refresh Rect PDUs,
-/// to the start of the next.
-///
-/// Each redraw encodes its whole area again, so without a gap a client sending the PDUs as fast as it reads the
-/// answers keeps the encoder busy redrawing the desktop.
+/// The least time from the end of one encoder redraw answering Refresh Rect PDUs to the start of the next, so a client
+/// sending them as fast as it reads the answers can't keep the encoder redrawing the desktop.
 const BITMAP_REDRAW_GAP: Duration = Duration::from_millis(300);
 
-/// Spaces the redraws the encoder sends from its kept desktop by [`BITMAP_REDRAW_GAP`].
-///
-/// A request after a quiet gap is drawn at once.
-/// Requests inside the gap are joined into one area, drawn when the gap ends.
+/// Spaces the encoder's redraws by [`BITMAP_REDRAW_GAP`]: a request after the gap is drawn at once, those inside it are
+/// joined into one area drawn when it ends.
 #[derive(Debug, Default)]
 struct BitmapRedraws {
     /// When the last redraw was written.
-    last: Option<Instant>,
+    last: Option<tokio::time::Instant>,
     pending: Option<InclusiveRectangle>,
 }
 
 impl BitmapRedraws {
     /// Returns the area to draw now, `area` joined with any pending one, or `None` when it waits for the gap's end.
     /// A returned area is drawn and then reported with [`Self::drawn`].
-    fn admit(&mut self, area: InclusiveRectangle, now: Instant) -> Option<InclusiveRectangle> {
+    fn admit(&mut self, area: InclusiveRectangle, now: tokio::time::Instant) -> Option<InclusiveRectangle> {
         let area = match self.pending.take() {
             Some(pending) => InclusiveRectangle::union_all(&[pending, area]),
             None => area,
@@ -7000,12 +6998,12 @@ impl BitmapRedraws {
         Some(area)
     }
 
-    fn drawn(&mut self, now: Instant) {
+    fn drawn(&mut self, now: tokio::time::Instant) {
         self.last = Some(now);
     }
 
     /// When the pending area is due, if there is one.
-    fn due(&self) -> Option<Instant> {
+    fn due(&self) -> Option<tokio::time::Instant> {
         self.pending
             .as_ref()
             .and(self.last)
@@ -8638,7 +8636,7 @@ mod tests {
 
     #[test]
     fn bitmap_redraws_inside_the_gap_are_joined_and_due_at_its_end() {
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let mut redraws = BitmapRedraws::default();
         assert_eq!(redraws.admit(rect(0, 0, 9, 9), start), Some(rect(0, 0, 9, 9)));
         redraws.drawn(start);
@@ -8657,7 +8655,7 @@ mod tests {
 
     #[test]
     fn a_bitmap_redraw_after_the_gap_takes_a_pending_area_along() {
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let mut redraws = BitmapRedraws::default();
         redraws.admit(rect(0, 0, 9, 9), start);
         redraws.drawn(start);
