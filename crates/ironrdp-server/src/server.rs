@@ -1614,13 +1614,10 @@ impl ErrorInfoDisconnectHandle {
     /// The disconnect takes effect only after the server handles this event.
     /// Unlike [`ServerEvent::Quit`], the client is told why: it decodes the
     /// PDU and can surface `error` to the user before the connection drops.
+    /// Every client is sent the PDU, including one that left
+    /// `RNS_UD_CS_SUPPORT_ERRINFO_PDU` off, as FreeRDP 3 does by default.
     ///
-    /// The one exception is a client that did not set
-    /// `RNS_UD_CS_SUPPORT_ERRINFO_PDU` in its Client Core Data: MS-RDPBCGR
-    /// 3.3.5.7.1 forbids sending it the PDU, so it is disconnected without
-    /// the reason.
-    ///
-    /// Either way the connection ends with a provider-initiated MCS
+    /// The connection then ends with a provider-initiated MCS
     /// Disconnect Provider Ultimatum, which tells the client that the server
     /// ended the session and the network did not fail.
     #[expect(
@@ -1726,13 +1723,10 @@ pub enum ServerEvent {
     /// client that replaced it, and the two ping-pong indefinitely. Telling
     /// the loser WHY it was disconnected is what makes it stay away.
     ///
-    /// The PDU is only sent to a client that set
-    /// `RNS_UD_CS_SUPPORT_ERRINFO_PDU` in its Client Core Data (MS-RDPBCGR
-    /// 3.3.5.7.1 forbids it otherwise).
-    /// Either way the connection ends with a provider-initiated MCS Disconnect
-    /// Provider Ultimatum ([MS-RDPBCGR 3.1.5.1.1]), so a client without the
-    /// reason still learns that the server ended the session; FreeRDP 3, which
-    /// leaves the flag unset by default, then stays away too.
+    /// The PDU goes to every client, whatever its
+    /// `RNS_UD_CS_SUPPORT_ERRINFO_PDU` flag says, and is followed by a
+    /// provider-initiated MCS Disconnect Provider Ultimatum
+    /// ([MS-RDPBCGR 3.1.5.1.1]).
     /// The anti-storm cooldown on [`RdpServer::run`] covers a client that
     /// reconnects anyway.
     ///
@@ -6817,11 +6811,11 @@ fn audio_redirection_wanted(flags: rdp::client_info::ClientInfoFlags) -> bool {
 }
 
 /// Tells the client why the session ends: sends `error_info` in a Set Error Info PDU ([MS-RDPBCGR 2.2.5.1.1]),
-/// best-effort. A client that did not set RNS_UD_CS_SUPPORT_ERRINFO_PDU is not sent the PDU ([MS-RDPBCGR 3.3.5.7.1]).
+/// best-effort.
+/// Every client is sent it, including one that left RNS_UD_CS_SUPPORT_ERRINFO_PDU off, as FreeRDP 3 does by default.
 /// `reason` names the reason in the logs.
 ///
 /// [MS-RDPBCGR 2.2.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
-/// [MS-RDPBCGR 3.3.5.7.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/e895ef8f-829a-4166-ad29-7d64d200c136
 async fn send_error_info(
     stage: &ServerActiveStage,
     writer: &mut impl FramedWrite,
@@ -6829,13 +6823,7 @@ async fn send_error_info(
     reason: &str,
 ) {
     match stage.encode_error_info(error_info) {
-        Ok(None) => {
-            debug!(
-                reason,
-                "Client did not opt into Set Error Info PDUs; disconnecting without the reason"
-            );
-        }
-        Ok(Some(bytes)) => {
+        Ok(bytes) => {
             if let Err(error) = writer.write_all(&bytes).await {
                 debug!(%error, reason, "Could not send the reason; disconnecting anyway");
             }
@@ -6846,8 +6834,8 @@ async fn send_error_info(
     }
 }
 
-/// Ends a server-initiated disconnection as [MS-RDPBCGR 1.3.1.4.3] describes, best-effort: `error_info` in a Set Error
-/// Info PDU for a client that opted into it (see [`send_error_info`]), then the MCS Disconnect Provider Ultimatum.
+/// Ends a server-initiated disconnection as [MS-RDPBCGR 1.3.1.4.3] describes, best-effort: `error_info` in a Set
+/// Error Info PDU (see [`send_error_info`]), then the MCS Disconnect Provider Ultimatum.
 /// `reason` names the reason in the logs.
 ///
 /// [MS-RDPBCGR 1.3.1.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/43ad66ef-67ac-4034-ad70-8fda54eb5115
@@ -6864,7 +6852,7 @@ async fn send_reason_and_ultimatum(
 /// Sends an MCS Disconnect Provider Ultimatum with reason rn-provider-initiated, as [MS-RDPBCGR 3.1.5.1.1] Sending of
 /// MCS Disconnect Provider Ultimatum PDU requires for an administrator-initiated disconnection, best-effort.
 ///
-/// It tells a client that gets no Set Error Info PDU that the server ended the session on purpose.
+/// It tells a client that ignores the Set Error Info PDU that the server ended the session on purpose.
 /// FreeRDP takes a connection that closes without it for a network failure and reconnects.
 ///
 /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
