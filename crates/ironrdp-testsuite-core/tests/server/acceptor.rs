@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
 
+use hmac::{Hmac, KeyInit, Mac as _};
 use ironrdp_acceptor::{
     Acceptor, AcceptorResult, ChannelConnectionSequence, ConnectionSetupHandler, CredsspAuthIdentity,
     FinalizationSequence, MultitransportSecurityRng, ReceivedCredentials, accept_begin, accept_credssp_with,
@@ -53,6 +54,8 @@ use ironrdp_svc::{StaticVirtualChannel, SvcMessage, SvcProcessor as _, client_en
 use ironrdp_testsuite_core::client_info::CLIENT_INFO_UNICODE;
 use ironrdp_testsuite_core::gcc::CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS;
 use ironrdp_testsuite_core::rdp::{CLIENT_DEMAND_ACTIVE_PDU_BUFFER, CLIENT_INFO_PDU_BUFFER};
+use md4::{Digest as _, Md4};
+use md5::Md5;
 
 const USER_CHANNEL_ID: u16 = 1002;
 const IO_CHANNEL_ID: u16 = 1003;
@@ -2716,9 +2719,11 @@ fn hand_driven_credssp(wrapping: Wrapping, username: &str, password: &str, alter
     .unwrap();
     let (mut client, mut message) = HandClient::start(wrapping, username, password, &public_key);
 
+    let mut exchanged = Vec::new();
     let mut step = 0;
     loop {
-        alteration.apply(step, &mut message);
+        alteration.apply(step, &mut message, &exchanged);
+        exchanged.push(message.clone());
         let request = match server.decode_client_message(&message) {
             Ok(request) => request.expect("the server reads every client message"),
             Err(error) => {
@@ -2743,6 +2748,7 @@ fn hand_driven_credssp(wrapping: Wrapping, username: &str, password: &str, alter
             Ok(None) => return Exchange::Accepted,
             Ok(Some(_)) => message = client.answer(&reply),
         }
+        exchanged.push(reply);
         step += 1;
     }
 }
@@ -2800,10 +2806,95 @@ fn clear_target_info_flag(message: &mut [u8]) {
     message[at + 62] &= !0x80;
 }
 
-/// A change to the client's messages that makes the logon fail after its AUTHENTICATE.
+/// The NTLM message in a CredSSP TsRequest's negoTokens.
+fn ntlm_token(message: &[u8]) -> Vec<u8> {
+    TsRequest::from_buffer(message)
+        .unwrap()
+        .nego_tokens
+        .expect("the TsRequest carries an NTLM message")
+}
+
+/// A payload field of an NTLM message whose length is the u16 at `at` and offset the u32 at `at + 4` ([MS-NLMP] 2.2.1.3).
+fn ntlm_field(message: &[u8], at: usize) -> core::ops::Range<usize> {
+    let length = usize::from(u16::from_le_bytes(message[at..at + 2].try_into().unwrap()));
+    let offset = usize::try_from(u32::from_le_bytes(message[at + 4..at + 8].try_into().unwrap())).unwrap();
+    offset..offset + length
+}
+
+fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+    let mut mac = <Hmac<Md5> as KeyInit>::new_from_slice(key).unwrap();
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+/// RC4K ([MS-NLMP] 6), which wraps the exported session key.
+fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut state: [u8; 256] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+    let mut j = 0u8;
+    for i in 0..256 {
+        j = j.wrapping_add(state[i]).wrapping_add(key[i % key.len()]);
+        state.swap(i, usize::from(j));
+    }
+    let (mut i, mut j) = (0u8, 0u8);
+    data.iter()
+        .map(|byte| {
+            i = i.wrapping_add(1);
+            j = j.wrapping_add(state[usize::from(i)]);
+            state.swap(usize::from(i), usize::from(j));
+            byte ^ state[usize::from(state[usize::from(i)].wrapping_add(state[usize::from(j)]))]
+        })
+        .collect()
+}
+
+/// Sets the MsvAvFlags of the AUTHENTICATE in `message` to `flags` and signs it again as a client logging on with the
+/// password "secret" that sends those flags would: NTProofStr, EncryptedRandomSessionKey and the MIC
+/// ([MS-NLMP] 3.1.5.1.2, 3.3.2). `exchanged` starts with the NEGOTIATE and CHALLENGE. The exported session key stays
+/// the same, so the client's later messages still match.
+fn sign_with_av_flags(message: &mut Vec<u8>, exchanged: &[Vec<u8>], flags: u32) {
+    const AV_FLAGS_WITH_MIC: [u8; 8] = [0x06, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00];
+    const MIC: core::ops::Range<usize> = 72..88;
+    let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let negotiate = ntlm_token(&exchanged[0]);
+    let challenge = ntlm_token(&exchanged[1]);
+    let server_challenge = &challenge[24..32];
+    edit_ts_request(message, |request| {
+        let token = request.nego_tokens.as_mut().unwrap();
+        let user: Vec<u16> = token[ntlm_field(token, 36)]
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect();
+        let user = String::from_utf16(&user).unwrap().to_uppercase();
+        let domain = token[ntlm_field(token, 28)].to_vec();
+        let response_key = hmac_md5(&Md4::digest(utf16("secret")), &[&utf16(&user), &domain]);
+        let response = ntlm_field(token, 20);
+        let proof = response.start..response.start + 16;
+        let key_exchange_key = hmac_md5(&response_key, &[&token[proof.clone()]]);
+        let wrapped_key = ntlm_field(token, 52);
+        assert_eq!(wrapped_key.len(), 16, "the client sends EncryptedRandomSessionKey");
+        let session_key = rc4(&key_exchange_key, &token[wrapped_key.clone()]);
+
+        let at = find_once(token, &AV_FLAGS_WITH_MIC);
+        token[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+        let new_proof = hmac_md5(&response_key, &[server_challenge, &token[proof.end..response.end]]);
+        token[proof].copy_from_slice(&new_proof);
+        let key_exchange_key = hmac_md5(&response_key, &[&new_proof]);
+        token[wrapped_key].copy_from_slice(&rc4(&key_exchange_key, &session_key));
+        token[MIC].fill(0);
+        let mic = hmac_md5(&session_key, &[&negotiate, &challenge, token]);
+        token[MIC].copy_from_slice(&mic);
+    });
+}
+
+/// A change to the client's messages, made before the server reads them.
 #[derive(Clone, Copy, Debug)]
 enum Alteration {
     None,
+    /// The AUTHENTICATE's MsvAvFlags set to this value, signed again for the right password.
+    AvFlags(u32),
+    /// Like `AvFlags`, with one bit of the MIC flipped after signing.
+    AvFlagsWithAlteredMic(u32),
     AuthenticateWithoutMicFlag,
     AuthenticateWithoutTargetInfo,
     PublicKeyProofEmpty,
@@ -2813,9 +2904,15 @@ enum Alteration {
 }
 
 impl Alteration {
-    /// Rewrites client message `step`, numbered from 0, before the server reads it.
-    fn apply(self, step: usize, message: &mut Vec<u8>) {
+    /// Rewrites client message `step`, numbered from 0, before the server reads it. `exchanged` holds the messages
+    /// before it, the client's and the server's in turn.
+    fn apply(self, step: usize, message: &mut Vec<u8>, exchanged: &[Vec<u8>]) {
         match (self, step) {
+            (Self::AvFlags(flags), 1) => sign_with_av_flags(message, exchanged, flags),
+            (Self::AvFlagsWithAlteredMic(flags), 1) => {
+                sign_with_av_flags(message, exchanged, flags);
+                edit_ts_request(message, |request| request.nego_tokens.as_mut().unwrap()[72] ^= 1);
+            }
             (Self::AuthenticateWithoutMicFlag, 1) => clear_mic_flag(message),
             (Self::AuthenticateWithoutTargetInfo, 1) => clear_target_info_flag(message),
             (Self::PublicKeyProofEmpty, 1) => {
@@ -2909,6 +3006,34 @@ fn credssp_refuses_an_authenticate_without_a_mic(
     };
     assert_eq!(reply, logon_failure_answer());
     assert_eq!(sspi_error_kind(&error), Some(sspi::ErrorKind::InvalidToken));
+}
+
+/// MsvAvFlags may set other bits next to the MIC bit ([MS-NLMP] 2.2.2.1): 0x1 for constrained authentication, 0x4 for
+/// an untrusted target SPN. A client sending them logs on, and its MIC is still checked.
+#[rstest::rstest]
+fn credssp_checks_the_mic_next_to_other_av_flags(#[values(0x2, 0x3, 0x6, 0x7)] flags: u32) {
+    // oracle: spec MS-NLMP §2.2.2.1: 0x1 and 0x4 leave the MIC that 0x2 announces in place.
+    assert!(
+        matches!(
+            hand_driven_credssp(Wrapping::Bare, "alice", "secret", Alteration::AvFlags(flags)),
+            Exchange::Accepted
+        ),
+        "a client with MsvAvFlags {flags:#x} and a good MIC should log on"
+    );
+
+    let exchange = hand_driven_credssp(
+        Wrapping::Bare,
+        "alice",
+        "secret",
+        Alteration::AvFlagsWithAlteredMic(flags),
+    );
+
+    // oracle: spec MS-NLMP §3.2.5.1.2: the server checks the MIC that MsvAvFlags announces.
+    let Exchange::Refused { reply, error } = exchange else {
+        panic!("an altered MIC should be refused with MsvAvFlags {flags:#x}");
+    };
+    assert_eq!(reply, logon_failure_answer());
+    assert_eq!(sspi_error_kind(&error), Some(sspi::ErrorKind::LogonDenied));
 }
 
 /// The server Demand Active carries `RDP` as its source descriptor, as the FreeRDP
