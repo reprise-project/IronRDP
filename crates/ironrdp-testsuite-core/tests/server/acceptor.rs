@@ -57,6 +57,7 @@ use ironrdp_testsuite_core::gcc::CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS;
 use ironrdp_testsuite_core::rdp::{CLIENT_DEMAND_ACTIVE_PDU_BUFFER, CLIENT_INFO_PDU_BUFFER};
 use md4::{Digest as _, Md4};
 use md5::Md5;
+use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, NegTokenTarg1};
 
 const USER_CHANNEL_ID: u16 = 1002;
 const IO_CHANNEL_ID: u16 = 1003;
@@ -3027,12 +3028,31 @@ fn authenticate_token(request: &mut TsRequest) -> Option<&mut Vec<u8>> {
     })
 }
 
+/// The NTLM message in a negoToken: bare, the mechToken of an SPNEGO NegTokenInit or the responseToken of a
+/// NegTokenResp.
+fn ntlm_message(nego_token: &[u8]) -> Vec<u8> {
+    if nego_token.starts_with(b"NTLMSSP\0") {
+        return nego_token.to_vec();
+    }
+    // A NegTokenInit comes in the GSS-API InitialContextToken, [APPLICATION 0] ([RFC 4178] 4.2).
+    let token = if nego_token.first() == Some(&0x60) {
+        let init: ApplicationTag0<GssApiNegInit> = picky_asn1_der::from_bytes(nego_token).unwrap();
+        init.0.neg_token_init.0.mech_token.0
+    } else {
+        let response: NegTokenTarg1 = picky_asn1_der::from_bytes(nego_token).unwrap();
+        response.0.response_token.0
+    };
+    token.expect("the SPNEGO token carries an NTLM message").0.0
+}
+
 /// The NTLM message in a CredSSP TsRequest's negoTokens.
 fn ntlm_token(message: &[u8]) -> Vec<u8> {
-    TsRequest::from_buffer(message)
-        .unwrap()
-        .nego_tokens
-        .expect("the TsRequest carries an NTLM message")
+    ntlm_message(
+        &TsRequest::from_buffer(message)
+            .unwrap()
+            .nego_tokens
+            .expect("the TsRequest carries an NTLM message"),
+    )
 }
 
 /// A payload field of an NTLM message whose length is the u16 at `at` and offset the u32 at `at + 4` ([MS-NLMP] 2.2.1.3).
@@ -3069,17 +3089,20 @@ fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Sets the MsvAvFlags of the AUTHENTICATE `token` to `flags` and signs it again as a client logging on with the
-/// password "secret" that sends those flags would: NTProofStr, EncryptedRandomSessionKey and the MIC
-/// ([MS-NLMP] 3.1.5.1.2, 3.3.2). `exchanged` starts with the NEGOTIATE and CHALLENGE. The exported session key stays
-/// the same, so the client's later messages still match.
-fn sign_with_av_flags(token: &mut [u8], exchanged: &[Vec<u8>], flags: u32) {
+/// Sets the MsvAvFlags of the AUTHENTICATE in `nego_token` to `flags` and signs it again as a client logging on with
+/// the password "secret" that sends those flags would: NTProofStr, EncryptedRandomSessionKey and the MIC
+/// ([MS-NLMP] 3.1.5.1.2, 3.3.2). `exchanged` starts with the NEGOTIATE and CHALLENGE, bare or in SPNEGO. The exported
+/// session key stays the same, so the client's later messages and an SPNEGO mechListMIC still match.
+fn sign_with_av_flags(nego_token: &mut [u8], exchanged: &[Vec<u8>], flags: u32) {
     const AV_FLAGS_WITH_MIC: [u8; 8] = [0x06, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00];
     const MIC: core::ops::Range<usize> = 72..88;
     let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
     let negotiate = ntlm_token(&exchanged[0]);
     let challenge = ntlm_token(&exchanged[1]);
     let server_challenge = &challenge[24..32];
+    let mut ntlm = ntlm_message(nego_token);
+    let token_at = find_once(nego_token, &ntlm);
+    let token = &mut ntlm;
     let user: Vec<u16> = token[ntlm_field(token, 36)]
         .chunks_exact(2)
         .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
@@ -3103,6 +3126,7 @@ fn sign_with_av_flags(token: &mut [u8], exchanged: &[Vec<u8>], flags: u32) {
     token[MIC].fill(0);
     let mic = hmac_md5(&session_key, &[&negotiate, &challenge, token]);
     token[MIC].copy_from_slice(&mic);
+    nego_token[token_at..token_at + ntlm.len()].copy_from_slice(&ntlm);
 }
 
 /// A change to the client's messages, made before the server reads them.
@@ -3465,22 +3489,20 @@ fn credssp_marked_done_drops_the_credential_list(
 /// MsvAvFlags may set other bits next to the MIC bit ([MS-NLMP] 2.2.2.1): 0x1 for constrained authentication, 0x4 for
 /// an untrusted target SPN. A client sending them logs on, and its MIC is still checked.
 #[rstest::rstest]
-fn credssp_checks_the_mic_next_to_other_av_flags(#[values(0x2, 0x3, 0x6, 0x7)] flags: u32) {
+fn credssp_checks_the_mic_next_to_other_av_flags(
+    #[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping,
+    #[values(0x2, 0x3, 0x6, 0x7)] flags: u32,
+) {
     // oracle: spec MS-NLMP §2.2.2.1: 0x1 and 0x4 leave the MIC that 0x2 announces in place.
     assert!(
         matches!(
-            hand_driven_credssp(Wrapping::Bare, "alice", "secret", Alteration::AvFlags(flags)),
+            hand_driven_credssp(wrapping, "alice", "secret", Alteration::AvFlags(flags)),
             Exchange::Accepted
         ),
         "a client with MsvAvFlags {flags:#x} and a good MIC should log on"
     );
 
-    let exchange = hand_driven_credssp(
-        Wrapping::Bare,
-        "alice",
-        "secret",
-        Alteration::AvFlagsWithAlteredMic(flags),
-    );
+    let exchange = hand_driven_credssp(wrapping, "alice", "secret", Alteration::AvFlagsWithAlteredMic(flags));
 
     // oracle: spec MS-NLMP §3.2.5.1.2: the server checks the MIC that MsvAvFlags announces.
     let Exchange::Refused { reply, error } = exchange else {
