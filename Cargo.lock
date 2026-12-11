@@ -3849,6 +3849,8 @@ dependencies = [
  "md4",
  "openh264",
  "paste",
+ "picky-asn1-der",
+ "picky-krb",
  "png",
  "pretty_assertions",
  "proptest",
