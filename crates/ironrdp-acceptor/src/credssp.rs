@@ -89,10 +89,11 @@ fn ntlm_authenticate(nego_token: &[u8]) -> Option<Cow<'_, [u8]>> {
     (message.starts_with(NTLM_SIGNATURE) && message.get(8..12) == Some(&[3, 0, 0, 0])).then_some(message)
 }
 
-/// Whether sspi checks a MIC in an AUTHENTICATE ([MS-NLMP] 2.2.1.3, 2.2.2.1).
+/// Whether an AUTHENTICATE carries a MIC that the acceptor accepts ([MS-NLMP] 2.2.1.3, 2.2.2.1).
 ///
-/// sspi reads the MIC only when NTLMSSP_NEGOTIATE_TARGET_INFO is set, and checks it only when the first MsvAvFlags
-/// pair in the NTLMv2 response has its MIC bit.
+/// sspi reads the 16 bytes after the Version as the MIC whatever the negotiate flags say, and checks them when the
+/// first MsvAvFlags pair in the NTLMv2 response has its MIC bit. Requiring NTLMSSP_NEGOTIATE_TARGET_INFO as well is
+/// the acceptor's own rule.
 fn carries_mic(message: &[u8]) -> bool {
     const NEGOTIATE_TARGET_INFO: u32 = 0x0080_0000;
     const AV_FLAGS: u16 = 6;
