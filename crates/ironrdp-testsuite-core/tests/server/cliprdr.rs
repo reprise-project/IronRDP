@@ -6,23 +6,33 @@ use core::task::Poll;
 use core::time::Duration;
 use std::sync::Arc;
 
-use ironrdp_cliprdr::CliprdrServer;
-use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
+use ironrdp_async::FramedWrite as _;
+use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp_cliprdr::pdu::{
     Capabilities, ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, ClipboardPdu,
     ClipboardProtocolVersion, FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
     FormatDataResponse, FormatList, LockDataId,
 };
-use ironrdp_core::{ReadCursor, decode_cursor, encode_vec, impl_as_any};
-use ironrdp_pdu::mcs::SendDataIndication;
+use ironrdp_cliprdr::{CliprdrClient, CliprdrServer};
+use ironrdp_core::{DecodeError, DecodeErrorKind, ReadCursor, decode_cursor, encode_vec, impl_as_any};
+use ironrdp_pdu::gcc::ClientNetworkData;
+use ironrdp_pdu::mcs::{DisconnectProviderUltimatum, DisconnectReason, SendDataIndication};
+use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
 use ironrdp_pdu::x224::X224;
-use ironrdp_server::{RdpServer, ServerEvent, drive_static_channel_events};
-use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
+use ironrdp_server::{
+    CliprdrServerFactory, RdpServer, ServerError, ServerEvent, ServerEventSender, ServerResult,
+    drive_static_channel_events,
+};
+use ironrdp_svc::{StaticChannelSet, StaticVirtualChannel, SvcProcessor as _, make_channel_definition};
 use ironrdp_tokio::TokioFramed;
+use rstest::rstest;
 use tokio::io::AsyncReadExt as _;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
+use super::acceptor::encode_send_data_request;
+use super::dynamic_channel_factory::TestDisplay;
 use super::stage;
+use crate::svc::EXCEEDS_MAX_SIZE;
 
 const CLIPBOARD_CHANNEL_ID: u16 = 1004;
 
@@ -163,4 +173,121 @@ async fn invalidated_clipboard_offer_is_discarded_after_preceding_event() {
         .process(&encode_vec(&file_list_request).unwrap())
         .unwrap();
     assert_eq!(reply.len(), 1, "stored file list was cleared by a discarded offer");
+}
+
+struct LimitedClipboard(Option<usize>);
+
+impl CliprdrBackendFactory for LimitedClipboard {
+    fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
+        Box::new(SilentBackend)
+    }
+}
+
+impl ServerEventSender for LimitedClipboard {
+    fn set_sender(&mut self, _: mpsc::UnboundedSender<ServerEvent>) {}
+}
+
+impl CliprdrServerFactory for LimitedClipboard {
+    fn max_message_size(&self) -> Option<usize> {
+        self.0
+    }
+}
+
+/// How a session ends on a server whose clipboard factory asks for `limit`, when the client starts a clipboard message
+/// of `declared` bytes and then disconnects.
+async fn session_after_clipboard_message_start(limit: Option<usize>, declared: u32) -> ServerResult<()> {
+    let mut server = RdpServer::builder()
+        .with_addr((Ipv4Addr::LOCALHOST, 0))
+        .with_no_security()
+        .with_no_input()
+        .with_display_handler(TestDisplay)
+        .with_cliprdr_factory(Some(Box::new(LimitedClipboard(limit))))
+        .build();
+    let (client, server_stream) = tokio::io::duplex(65536);
+    let client = async move {
+        let mut client = TokioFramed::new(client);
+        let clipboard = StaticVirtualChannel::new(CliprdrClient::new(Box::new(SilentBackend)));
+        let activation = super::activation::play_client_with_network(
+            &mut client,
+            false,
+            &[],
+            None,
+            Some(ClientNetworkData {
+                channels: vec![make_channel_definition(&clipboard)],
+            }),
+        )
+        .await;
+        let [clipboard_id] = activation.static_channel_ids.as_slice() else {
+            panic!("expected the clipboard channel alone");
+        };
+        let mut first_chunk = encode_vec(&ChannelPduHeader {
+            length: declared,
+            flags: ChannelControlFlags::FLAG_FIRST,
+        })
+        .unwrap();
+        first_chunk.extend_from_slice(&[0; 8]);
+        client
+            .write_all(&encode_send_data_request(
+                activation.user_channel_id,
+                *clipboard_id,
+                &first_chunk,
+            ))
+            .await
+            .unwrap();
+        // The server may already have closed the connection.
+        let _ = client
+            .write_all(
+                &encode_vec(&X224(DisconnectProviderUltimatum {
+                    reason: DisconnectReason::UserRequested,
+                }))
+                .unwrap(),
+            )
+            .await;
+    };
+    let (result, ()) = tokio::join!(server.run_connection(server_stream), client);
+    result
+}
+
+/// The reason of the first invalid `length` field in the source chain of `error`.
+fn length_error(error: &ServerError) -> Option<&'static str> {
+    let error: &dyn core::error::Error = error;
+    let chain = core::iter::successors(Some(error), |error| error.source());
+    chain
+        .filter_map(|error| error.downcast_ref::<DecodeError>())
+        .find_map(|error| match error.kind() {
+            DecodeErrorKind::InvalidField {
+                field: "length",
+                reason,
+                ..
+            } => Some(*reason),
+            _ => None,
+        })
+}
+
+// oracle: mutant the server not giving the clipboard channel the message limit its factory asks for.
+#[tokio::test]
+async fn a_clipboard_message_over_the_factory_limit_ends_the_session() {
+    let error = session_after_clipboard_message_start(Some(1024), 1025)
+        .await
+        .expect_err("the session went on");
+
+    assert_eq!(
+        length_error(&error),
+        Some(EXCEEDS_MAX_SIZE),
+        "the session ended for another reason: {error:?}"
+    );
+}
+
+// oracle: mutant the server bounding the clipboard channel below the limit its factory asks for, or with none asked.
+#[rstest]
+#[case::at_the_limit(Some(1024), 1024)]
+#[case::without_a_limit(None, 64 << 20)]
+#[tokio::test]
+async fn a_clipboard_message_within_the_factory_limit_keeps_the_session(
+    #[case] limit: Option<usize>,
+    #[case] declared: u32,
+) {
+    session_after_clipboard_message_start(limit, declared)
+        .await
+        .expect("the session ends when the client disconnects");
 }
