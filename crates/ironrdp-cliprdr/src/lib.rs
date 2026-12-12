@@ -669,7 +669,10 @@ impl<R: Role> Cliprdr<R> {
     }
 
     /// Bounds the messages reassembled from the peer to `limit` bytes; a longer one fails the channel.
-    /// Without it a peer can declare a message of up to 4 GiB and have it buffered as it arrives.
+    /// Without it a peer can declare a message of up to 4 GiB and have it buffered as it arrives
+    /// ([3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data).
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
     #[must_use]
     pub fn with_max_message_size(mut self, limit: usize) -> Self {
         self.max_message_size = Some(limit);
