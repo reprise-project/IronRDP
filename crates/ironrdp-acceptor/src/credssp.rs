@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ironrdp_async::NetworkClient;
 use ironrdp_connector::sspi::credssp::{
     CredSspServer, CredentialsProxy, NStatusCode, ServerError, ServerMode, ServerState, TsRequest,
@@ -11,6 +13,7 @@ use ironrdp_connector::{
 };
 use ironrdp_core::{WriteBuf, other_err};
 use ironrdp_pdu::PduHint;
+use picky_krb::gss_api::NegTokenTarg1;
 use tracing::debug;
 
 /// Selects the authentication provider used inside CredSSP.
@@ -66,6 +69,65 @@ fn client_error_code(error: &sspi::Error) -> Option<NStatusCode> {
     }
 }
 
+/// The NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3) in a client's negoToken, bare or as the responseToken of an
+/// SPNEGO NegTokenResp ([RFC 4178] 4.2.2).
+fn ntlm_authenticate(nego_token: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let message = if nego_token.starts_with(NTLM_SIGNATURE) {
+        Cow::Borrowed(nego_token)
+    } else {
+        let response: NegTokenTarg1 = picky_asn1_der::from_bytes(nego_token).ok()?;
+        Cow::Owned(response.0.response_token.0?.0.0)
+    };
+    (message.starts_with(NTLM_SIGNATURE) && message.get(8..12) == Some(&[3, 0, 0, 0])).then_some(message)
+}
+
+/// Whether an AUTHENTICATE announces a MIC: the first MsvAvFlags pair in its NTLMv2 response has the MIC bit
+/// ([MS-NLMP] 2.2.1.3, 2.2.2.1, 2.2.2.7).
+///
+/// NTProofStr covers the NTLMv2 response, so the flag cannot be cleared in transit. sspi checks the MIC the flag
+/// announces.
+fn announces_mic(message: &[u8]) -> bool {
+    const AV_EOL: u16 = 0;
+    const AV_FLAGS: u16 = 6;
+    const AV_FLAG_MIC: u32 = 0x2;
+    /// NTProofStr and the fixed fields of NTLMv2_CLIENT_CHALLENGE before its AvPairs ([MS-NLMP] 2.2.2.7, 2.2.2.8).
+    const AV_PAIRS_OFFSET: usize = 16 + 28;
+
+    fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?))
+    }
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    }
+
+    let mic_flag = || -> Option<bool> {
+        let length = usize::from(u16_at(message, 20)?);
+        let offset = usize::try_from(u32_at(message, 24)?).ok()?;
+        let response = message.get(offset..offset.checked_add(length)?)?;
+        let mut av_pairs = response.get(AV_PAIRS_OFFSET..)?;
+        loop {
+            let id = u16_at(av_pairs, 0)?;
+            let value = av_pairs.get(4..4 + usize::from(u16_at(av_pairs, 2)?))?;
+            match id {
+                AV_EOL => return Some(false),
+                AV_FLAGS => return Some(value.len() == 4 && u32_at(value, 0)? & AV_FLAG_MIC != 0),
+                _ => av_pairs = &av_pairs[4 + value.len()..],
+            }
+        }
+    };
+    mic_flag().unwrap_or(false)
+}
+
+/// A generator that ends at once with `error`, for a request refused before sspi reads it.
+fn refused<'a>(error: sspi::Error) -> CredsspProcessGenerator<'a> {
+    Generator::new(move |_| async move {
+        Err(ServerError {
+            ts_request: None,
+            error,
+        })
+    })
+}
+
 pub type CredsspProcessGenerator<'a> =
     Generator<'a, NetworkRequest, sspi::Result<Vec<u8>>, Result<ServerState, ServerError>>;
 
@@ -76,6 +138,7 @@ pub struct CredsspSequence<'a> {
     /// Boxed so that the futures holding a `CredsspSequence` stay small.
     bare_ntlm_server: Option<Box<CredSspServer<CredentialsProxyImpl<'a>>>>,
     state: CredsspState,
+    require_ntlm_mic: bool,
 }
 
 #[derive(Debug)]
@@ -272,9 +335,19 @@ impl<'a> CredsspSequence<'a> {
             server,
             bare_ntlm_server,
             state: CredsspState::Ongoing,
+            require_ntlm_mic: false,
         };
 
         Ok(sequence)
+    }
+
+    /// Refuses an NTLM AUTHENTICATE, bare or in SPNEGO, that does not announce a MIC.
+    ///
+    /// The server's CHALLENGE carries MsvAvTimestamp, so an NTLMv2 client should send a MIC ([MS-NLMP] 3.1.5.1.2),
+    /// which authenticates the NEGOTIATE and CHALLENGE messages and with them the negotiated flags. sspi checks a MIC
+    /// that the client announces, and accepts an AUTHENTICATE without one. Off by default.
+    pub fn set_require_ntlm_mic(&mut self, require: bool) {
+        self.require_ntlm_mic = require;
     }
 
     /// Returns Some(ts_request) when a TS request is received from client,
@@ -318,6 +391,21 @@ impl<'a> CredsspSequence<'a> {
                 .is_some_and(|token| token.starts_with(NTLM_SIGNATURE))
         {
             self.server = *bare_ntlm_server;
+        }
+
+        if self.require_ntlm_mic {
+            // Like sspi's own parsing, which runs inside the generator, a panic here must not end the process.
+            let announces_mic = std::panic::catch_unwind(|| {
+                let authenticate = ntlm_authenticate(request.nego_tokens.as_deref()?)?;
+                Some(announces_mic(&authenticate))
+            })
+            .unwrap_or(Some(false));
+            if announces_mic == Some(false) {
+                return refused(sspi::Error::new(
+                    sspi::ErrorKind::InvalidToken,
+                    "the NTLM AUTHENTICATE carries no MIC",
+                ));
+            }
         }
 
         self.server.process(request)

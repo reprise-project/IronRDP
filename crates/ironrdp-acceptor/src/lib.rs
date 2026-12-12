@@ -554,6 +554,7 @@ where
             public_key,
             kerberos_config,
         )?;
+        sequence.set_require_ntlm_mic(acceptor.require_ntlm_mic);
 
         loop {
             let Some(next_pdu_hint) = sequence.next_pdu_hint()? else {

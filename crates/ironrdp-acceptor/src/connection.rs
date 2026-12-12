@@ -168,6 +168,7 @@ pub struct Acceptor {
     credentials_handled: bool,
     received_auto_reconnect: Option<ClientAutoReconnect>,
     allow_unverified_credentials: bool,
+    pub(crate) require_ntlm_mic: bool,
     reactivation: bool,
     honor_client_desktop_size: Option<DesktopSize>,
     /// Whether the RDP Negotiation Response advertises the Graphics Pipeline Extension.
@@ -564,6 +565,7 @@ impl Acceptor {
             credentials_handled: false,
             received_auto_reconnect: None,
             allow_unverified_credentials: false,
+            require_ntlm_mic: false,
             reactivation: false,
             honor_client_desktop_size: None,
             offer_graphics_pipeline: false,
@@ -662,6 +664,14 @@ impl Acceptor {
     /// Allows ClientInfo credentials to be validated by an external logon provider.
     pub fn set_allow_unverified_credentials(&mut self, allow: bool) {
         self.allow_unverified_credentials = allow;
+    }
+
+    /// Makes CredSSP refuse an NTLM client that does not send a MIC; see
+    /// [`CredsspSequence::set_require_ntlm_mic`](crate::credssp::CredsspSequence::set_require_ntlm_mic).
+    ///
+    /// Off by default. Has no effect with `CredsspBackend::Windows`.
+    pub fn set_require_ntlm_mic(&mut self, require: bool) {
+        self.require_ntlm_mic = require;
     }
 
     /// Advertise the [MS-RDPEGFX] Graphics Pipeline Extension by setting `DYNVC_GFX_PROTOCOL_SUPPORTED` in the
@@ -882,6 +892,7 @@ impl Acceptor {
             credentials_handled: consumed.credentials_handled,
             received_auto_reconnect: consumed.received_auto_reconnect,
             allow_unverified_credentials: consumed.allow_unverified_credentials,
+            require_ntlm_mic: consumed.require_ntlm_mic,
             reactivation: true,
             honor_client_desktop_size: consumed.honor_client_desktop_size,
             offer_graphics_pipeline: consumed.offer_graphics_pipeline,

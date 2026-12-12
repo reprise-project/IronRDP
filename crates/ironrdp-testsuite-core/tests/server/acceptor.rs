@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
 
+use hmac::{Hmac, KeyInit, Mac as _};
 use ironrdp_acceptor::{
     Acceptor, AcceptorResult, ChannelConnectionSequence, ConnectionSetupHandler, FinalizationSequence,
     MultitransportSecurityRng, ReceivedCredentials, accept_begin, accept_credssp_with, accept_finalize,
@@ -16,7 +17,7 @@ use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp_connector::sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, NStatusCode, TsRequest};
 use ironrdp_connector::sspi::generator::{GeneratorState, NetworkRequest};
 use ironrdp_connector::sspi::ntlm::NtlmConfig;
-use ironrdp_connector::sspi::{AuthIdentity, NegotiateConfig, Username};
+use ironrdp_connector::sspi::{self, AuthIdentity, NegotiateConfig, Username};
 use ironrdp_connector::{
     ConnectorError, ConnectorErrorExt as _, ConnectorErrorKind, ConnectorResult, DesktopSize, Sequence, Written,
     encode_x224_packet,
@@ -53,6 +54,9 @@ use ironrdp_svc::{StaticVirtualChannel, SvcMessage, SvcProcessor as _, client_en
 use ironrdp_testsuite_core::client_info::CLIENT_INFO_UNICODE;
 use ironrdp_testsuite_core::gcc::CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS;
 use ironrdp_testsuite_core::rdp::{CLIENT_DEMAND_ACTIVE_PDU_BUFFER, CLIENT_INFO_PDU_BUFFER};
+use md4::{Digest as _, Md4};
+use md5::Md5;
+use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, NegTokenTarg1};
 
 const USER_CHANNEL_ID: u16 = 1002;
 const IO_CHANNEL_ID: u16 = 1003;
@@ -1606,6 +1610,8 @@ struct HandshakeStream {
     credssp_client: Option<CredsspSequence>,
     fail_writes: bool,
     spnego_credssp_client: Option<Box<CredSspClient>>,
+    /// Applied to each message of `credssp_client` before the acceptor reads it.
+    edit_client_message: Option<fn(&mut [u8])>,
 }
 
 impl StreamWrapper for HandshakeStream {
@@ -1652,7 +1658,11 @@ impl FramedWrite for HandshakeStream {
             let request = client.decode_server_message(buf).unwrap().unwrap();
             // A request with an error code ends the exchange; the client does not answer it.
             if request.error_code.is_none() {
-                self.incoming.push_back(client_credssp_message(client, request));
+                let mut message = client_credssp_message(client, request);
+                if let Some(edit) = self.edit_client_message {
+                    edit(&mut message);
+                }
+                self.incoming.push_back(message);
             }
         }
         if let Some(client) = self.spnego_credssp_client.as_mut()
@@ -2626,6 +2636,376 @@ async fn an_empty_credential_list_leaves_client_info_credentials_to_the_validato
     let received = &handler.received[0];
     assert_eq!(received.origin, ironrdp_acceptor::CredentialOrigin::ClientInfo);
     assert_eq!(received.credentials, CLIENT_INFO_UNICODE.credentials);
+}
+
+/// Which framing a hand-driven CredSSP client puts its NTLM messages in.
+#[derive(Clone, Copy, Debug)]
+enum Wrapping {
+    /// Bare NTLM, as the connector's client sends it.
+    Bare,
+    /// NTLM wrapped in SPNEGO, as mstsc sends it.
+    Spnego,
+}
+
+enum HandClient {
+    Bare(Box<CredsspSequence>),
+    Spnego(Box<CredSspClient>),
+}
+
+impl HandClient {
+    /// Returns the client, logging on as alice/secret, and its first message.
+    fn start(wrapping: Wrapping, public_key: &[u8]) -> (Self, Vec<u8>) {
+        match wrapping {
+            Wrapping::Bare => {
+                let (mut client, request) = CredsspSequence::init(
+                    ironrdp_connector::Credentials::UsernamePassword {
+                        username: "alice".to_owned(),
+                        password: "secret".to_owned(),
+                    },
+                    None,
+                    SecurityProtocol::HYBRID,
+                    "server.example.com".to_owned().into(),
+                    public_key.to_vec(),
+                    CredsspAuth::Ntlm,
+                )
+                .unwrap();
+                let message = client_credssp_message(&mut client, request);
+                (Self::Bare(Box::new(client)), message)
+            }
+            Wrapping::Spnego => {
+                let mut client = spnego_credssp_client("alice", "secret", public_key);
+                let message = spnego_credssp_message(&mut client, TsRequest::default());
+                (Self::Spnego(Box::new(client)), message)
+            }
+        }
+    }
+
+    fn answer(&mut self, reply: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Bare(client) => {
+                let request = client.decode_server_message(reply).unwrap().unwrap();
+                client_credssp_message(client, request)
+            }
+            Self::Spnego(client) => spnego_credssp_message(client, TsRequest::from_buffer(reply).unwrap()),
+        }
+    }
+}
+
+enum Exchange {
+    Accepted,
+    /// The error the server's sequence ended on.
+    Refused(ConnectorError),
+}
+
+/// Runs CredSSP between a client logging on as alice/secret and the acceptor's sequence for alice/secret, outside the
+/// panic guard of `accept_credssp_with`. `alteration` changes the AUTHENTICATE before the server reads it.
+fn hand_driven_credssp(wrapping: Wrapping, require_mic: bool, alteration: Alteration) -> Exchange {
+    let public_key = vec![0x42; 32];
+    let identity = AuthIdentity {
+        username: Username::new("alice", None).unwrap(),
+        password: "secret".to_owned().into(),
+    };
+    let mut server = ironrdp_acceptor::credssp::CredsspSequence::init(
+        &identity,
+        "client.example.com".to_owned().into(),
+        public_key.clone(),
+        None,
+    )
+    .unwrap();
+    server.set_require_ntlm_mic(require_mic);
+    let (mut client, mut message) = HandClient::start(wrapping, &public_key);
+
+    // The client's and the server's messages so far, in turn.
+    let mut exchanged = Vec::new();
+    loop {
+        if exchanged.len() == 2 {
+            alteration.apply(&mut message, &exchanged);
+        }
+        exchanged.push(message.clone());
+        let request = server
+            .decode_client_message(&message)
+            .unwrap()
+            .expect("the server reads every client message");
+        let result = {
+            let mut generator = server.process_ts_request(request);
+            let GeneratorState::Completed(result) = generator.start() else {
+                panic!("NTLM should not make network requests");
+            };
+            result
+        };
+        let mut buf = WriteBuf::new();
+        server.handle_process_result(result, &mut buf).unwrap();
+        let reply = buf.filled().to_vec();
+        match server.next_pdu_hint() {
+            Err(error) => return Exchange::Refused(error),
+            Ok(None) => return Exchange::Accepted,
+            Ok(Some(_)) => message = client.answer(&reply),
+        }
+        exchanged.push(reply);
+    }
+}
+
+/// The sspi error kind somewhere in `error`'s source chain.
+fn sspi_error_kind(error: &ConnectorError) -> Option<sspi::ErrorKind> {
+    let error: &dyn core::error::Error = error;
+    core::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref::<sspi::Error>())
+        .map(|error| error.error_type)
+}
+
+fn edit_ts_request(message: &mut Vec<u8>, edit: impl FnOnce(&mut TsRequest)) {
+    let mut request = TsRequest::from_buffer(message).unwrap();
+    edit(&mut request);
+    message.clear();
+    request.encode_ts_request(message).unwrap();
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+fn find_once(haystack: &[u8], needle: &[u8]) -> usize {
+    let at = find(haystack, needle).expect("the message holds the pattern");
+    assert!(
+        find(&haystack[at + 1..], needle).is_none(),
+        "the message holds the pattern once"
+    );
+    at
+}
+
+/// The MsvAvFlags AV pair ([MS-NLMP] 2.2.2.1) that sspi's client sends in its NTLMv2 response: the MIC bit only.
+const AV_FLAGS_WITH_MIC: [u8; 8] = [0x06, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00];
+
+/// The NTLM message in a negoToken: bare, the mechToken of an SPNEGO NegTokenInit or the responseToken of a
+/// NegTokenResp.
+fn ntlm_message(nego_token: &[u8]) -> Vec<u8> {
+    if nego_token.starts_with(b"NTLMSSP\0") {
+        return nego_token.to_vec();
+    }
+    // A NegTokenInit comes in the GSS-API InitialContextToken, [APPLICATION 0] ([RFC 4178] 4.2).
+    let token = if nego_token.first() == Some(&0x60) {
+        let init: ApplicationTag0<GssApiNegInit> = picky_asn1_der::from_bytes(nego_token).unwrap();
+        init.0.neg_token_init.0.mech_token.0
+    } else {
+        let response: NegTokenTarg1 = picky_asn1_der::from_bytes(nego_token).unwrap();
+        response.0.response_token.0
+    };
+    token.expect("the SPNEGO token carries an NTLM message").0.0
+}
+
+/// The NTLM message in a CredSSP TsRequest's negoTokens.
+fn ntlm_token(message: &[u8]) -> Vec<u8> {
+    ntlm_message(
+        &TsRequest::from_buffer(message)
+            .unwrap()
+            .nego_tokens
+            .expect("the TsRequest carries an NTLM message"),
+    )
+}
+
+/// A payload field of an NTLM message whose length is the u16 at `at` and offset the u32 at `at + 4` ([MS-NLMP] 2.2.1.3).
+fn ntlm_field(message: &[u8], at: usize) -> core::ops::Range<usize> {
+    let length = usize::from(u16::from_le_bytes(message[at..at + 2].try_into().unwrap()));
+    let offset = usize::try_from(u32::from_le_bytes(message[at + 4..at + 8].try_into().unwrap())).unwrap();
+    offset..offset + length
+}
+
+fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
+    let mut mac = <Hmac<Md5> as KeyInit>::new_from_slice(key).unwrap();
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+/// RC4K ([MS-NLMP] 6), which wraps the exported session key.
+fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut state: [u8; 256] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+    let mut j = 0u8;
+    for i in 0..256 {
+        j = j.wrapping_add(state[i]).wrapping_add(key[i % key.len()]);
+        state.swap(i, usize::from(j));
+    }
+    let (mut i, mut j) = (0u8, 0u8);
+    data.iter()
+        .map(|byte| {
+            i = i.wrapping_add(1);
+            j = j.wrapping_add(state[usize::from(i)]);
+            state.swap(usize::from(i), usize::from(j));
+            byte ^ state[usize::from(state[usize::from(i)].wrapping_add(state[usize::from(j)]))]
+        })
+        .collect()
+}
+
+/// Sets the MsvAvFlags of the AUTHENTICATE in `message` to `flags` and signs it again as a client logging on with the
+/// password "secret" that sends those flags would: NTProofStr, EncryptedRandomSessionKey and the MIC
+/// ([MS-NLMP] 3.1.5.1.2, 3.3.2). `exchanged` starts with the NEGOTIATE and CHALLENGE, bare or in SPNEGO. The exported
+/// session key stays the same, so the client's later messages and an SPNEGO mechListMIC still match.
+fn sign_with_av_flags(message: &mut Vec<u8>, exchanged: &[Vec<u8>], flags: u32) {
+    const MIC: core::ops::Range<usize> = 72..88;
+    let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let negotiate = ntlm_token(&exchanged[0]);
+    let challenge = ntlm_token(&exchanged[1]);
+    let server_challenge = &challenge[24..32];
+    edit_ts_request(message, |request| {
+        let nego_token = request.nego_tokens.as_mut().unwrap();
+        let mut token = ntlm_message(nego_token);
+        let token_at = find_once(nego_token, &token);
+        let user: Vec<u16> = token[ntlm_field(&token, 36)]
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect();
+        let user = String::from_utf16(&user).unwrap().to_uppercase();
+        let domain = token[ntlm_field(&token, 28)].to_vec();
+        let response_key = hmac_md5(&Md4::digest(utf16("secret")), &[&utf16(&user), &domain]);
+        let response = ntlm_field(&token, 20);
+        let proof = response.start..response.start + 16;
+        let key_exchange_key = hmac_md5(&response_key, &[&token[proof.clone()]]);
+        let wrapped_key = ntlm_field(&token, 52);
+        assert_eq!(wrapped_key.len(), 16, "the client sends EncryptedRandomSessionKey");
+        let session_key = rc4(&key_exchange_key, &token[wrapped_key.clone()]);
+
+        let at = find_once(&token, &AV_FLAGS_WITH_MIC);
+        token[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+        let new_proof = hmac_md5(&response_key, &[server_challenge, &token[proof.end..response.end]]);
+        token[proof].copy_from_slice(&new_proof);
+        let key_exchange_key = hmac_md5(&response_key, &[&new_proof]);
+        token[wrapped_key].copy_from_slice(&rc4(&key_exchange_key, &session_key));
+        token[MIC].fill(0);
+        let mic = hmac_md5(&session_key, &[&negotiate, &challenge, &token]);
+        token[MIC].copy_from_slice(&mic);
+        nego_token[token_at..token_at + token.len()].copy_from_slice(&token);
+    });
+}
+
+/// A change to the client's AUTHENTICATE, made before the server reads it.
+#[derive(Clone, Copy, Debug)]
+enum Alteration {
+    /// MsvAvFlags set to this value, signed again for the right password.
+    AvFlags(u32),
+    /// Like `AvFlags`, with one bit of the MIC flipped after signing.
+    AvFlagsWithAlteredMic(u32),
+}
+
+impl Alteration {
+    /// Rewrites the AUTHENTICATE in `message`. `exchanged` holds the NEGOTIATE and CHALLENGE.
+    fn apply(self, message: &mut Vec<u8>, exchanged: &[Vec<u8>]) {
+        match self {
+            Self::AvFlags(flags) => sign_with_av_flags(message, exchanged, flags),
+            Self::AvFlagsWithAlteredMic(flags) => {
+                sign_with_av_flags(message, exchanged, flags);
+                edit_ts_request(message, |request| {
+                    let nego_token = request.nego_tokens.as_mut().unwrap();
+                    let at = find_once(nego_token, b"NTLMSSP\0\x03\0\0\0");
+                    nego_token[at + 72] ^= 1;
+                });
+            }
+        }
+    }
+}
+
+/// A client that sends no MIC logs on by default, and is refused when the MIC is required, even with the right
+/// password.
+// oracle: spec MS-NLMP §3.1.5.1.2: with MsvAvTimestamp in the CHALLENGE the client provides a MIC.
+// oracle: mutant requiring the MIC by default, or never.
+#[rstest::rstest]
+fn credssp_refuses_a_client_without_a_mic_only_when_required(
+    #[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping,
+    #[values(false, true)] require_mic: bool,
+) {
+    let exchange = hand_driven_credssp(wrapping, require_mic, Alteration::AvFlags(0));
+
+    match exchange {
+        Exchange::Accepted => assert!(!require_mic, "a client without a MIC should be refused"),
+        Exchange::Refused(error) => {
+            assert!(require_mic, "a client without a MIC should log on by default: {error}");
+            assert_eq!(sspi_error_kind(&error), Some(sspi::ErrorKind::InvalidToken));
+        }
+    }
+}
+
+/// MsvAvFlags may set other bits next to the MIC bit ([MS-NLMP] 2.2.2.1): 0x1 for constrained authentication, 0x4 for
+/// an untrusted target SPN. With the MIC required, a client sending them logs on, and its MIC is still checked.
+#[rstest::rstest]
+fn a_required_mic_is_checked_next_to_other_av_flags(
+    #[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping,
+    #[values(0x2, 0x3, 0x6, 0x7)] flags: u32,
+) {
+    // oracle: spec MS-NLMP §2.2.2.1: 0x1 and 0x4 leave the MIC that 0x2 announces in place.
+    assert!(
+        matches!(
+            hand_driven_credssp(wrapping, true, Alteration::AvFlags(flags)),
+            Exchange::Accepted
+        ),
+        "a client with MsvAvFlags {flags:#x} and a good MIC should log on"
+    );
+
+    let exchange = hand_driven_credssp(wrapping, true, Alteration::AvFlagsWithAlteredMic(flags));
+
+    // oracle: spec MS-NLMP §3.2.5.1.2: the server checks the MIC that MsvAvFlags announces.
+    let Exchange::Refused(error) = exchange else {
+        panic!("an altered MIC should be refused with MsvAvFlags {flags:#x}");
+    };
+    assert_eq!(sspi_error_kind(&error), Some(sspi::ErrorKind::LogonDenied));
+}
+
+/// Clears the MIC bit of the MsvAvFlags in a CredSSP message that carries the client's AUTHENTICATE, keeping every
+/// length. The NTLMv2 response no longer matches its NTProofStr, so the logon fails either way; what differs is
+/// whether the acceptor refuses it before sspi checks the response.
+fn clear_mic_flag_of_authenticate(message: &mut [u8]) {
+    if find(message, b"NTLMSSP\0\x03\0\0\0").is_some() {
+        let at = find_once(message, &AV_FLAGS_WITH_MIC);
+        message[at + 4] = 0;
+    }
+}
+
+/// `Acceptor::set_require_ntlm_mic` reaches the CredSSP exchange that `accept_credssp_with` runs.
+// oracle: mutant dropping the acceptor's setting on the way to the CredSSP sequence
+#[rstest::rstest]
+#[case::required(true, sspi::ErrorKind::InvalidToken)]
+#[case::not_required(false, sspi::ErrorKind::LogonDenied)]
+#[tokio::test]
+async fn the_acceptor_passes_the_mic_requirement_to_credssp(
+    #[case] require_mic: bool,
+    #[case] reason: sspi::ErrorKind,
+) {
+    let protocol = SecurityProtocol::HYBRID;
+    let mut acceptor = negotiated_acceptor(protocol);
+    acceptor.set_require_ntlm_mic(require_mic);
+    let public_key = vec![0x42; 32];
+    let (mut client, request) = CredsspSequence::init(
+        ironrdp_connector::Credentials::UsernamePassword {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+        },
+        None,
+        protocol,
+        "server.example.com".to_owned().into(),
+        public_key.clone(),
+        CredsspAuth::Ntlm,
+    )
+    .unwrap();
+    let first_message = client_credssp_message(&mut client, request);
+    let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: [first_message].into(),
+        credssp_client: Some(client),
+        edit_client_message: Some(clear_mic_flag_of_authenticate),
+        ..HandshakeStream::default()
+    });
+
+    let error = accept_credssp_with(
+        &mut framed,
+        &mut acceptor,
+        &mut NoNetwork,
+        "client.example.com".to_owned().into(),
+        public_key,
+        None,
+        &mut SetupHandler::default(),
+    )
+    .await
+    .expect_err("the altered AUTHENTICATE should be refused");
+
+    assert_eq!(sspi_error_kind(&error), Some(reason));
 }
 
 /// The server Demand Active carries `RDP` as its source descriptor, as the FreeRDP
