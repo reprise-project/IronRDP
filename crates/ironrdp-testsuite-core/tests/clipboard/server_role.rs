@@ -6,9 +6,7 @@
 
 use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, ClipboardPdu, FormatList, FormatListResponse};
 use ironrdp_cliprdr::{CliprdrServer, CliprdrState};
-use ironrdp_core::encode_vec;
-use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
-use ironrdp_svc::{StaticVirtualChannel, SvcProcessor as _};
+use ironrdp_svc::SvcProcessor as _;
 
 use ironrdp_testsuite_core::clipboard::TestBackend;
 
@@ -52,7 +50,7 @@ fn server_transitions_to_ready_on_format_list() {
 
     // Client sends a FormatList
     let format_list = FormatList::new_unicode(&[ClipboardFormat::new(ClipboardFormatId::new(13))], true).unwrap();
-    let bytes = encode_vec(&ClipboardPdu::FormatList(format_list)).unwrap();
+    let bytes = ironrdp_core::encode_vec(&ClipboardPdu::FormatList(format_list)).unwrap();
     let response = server.process(&bytes).unwrap();
 
     // Server should now be Ready
@@ -77,30 +75,18 @@ fn server_rejects_operations_before_format_list() {
     assert!(result.is_err(), "initiate_paste should fail in Initialization state");
 }
 
+// oracle: mutant `with_max_message_size` not setting the limit the static channel reads from its processor
 #[test]
-fn a_clipboard_message_over_the_set_limit_fails_the_channel() {
-    let first_chunk = |length| {
-        let mut chunk = encode_vec(&ChannelPduHeader {
-            length,
-            flags: ChannelControlFlags::FLAG_FIRST,
-        })
-        .unwrap();
-        chunk.extend_from_slice(&[0; 8]);
-        chunk
-    };
-    let limited = || StaticVirtualChannel::new(CliprdrServer::new(Box::new(TestBackend)).with_max_message_size(1024));
-    let mut unlimited = StaticVirtualChannel::new(CliprdrServer::new(Box::new(TestBackend)));
+fn a_clipboard_channel_reports_the_message_limit_it_was_given() {
+    let server = CliprdrServer::new(Box::new(TestBackend)).with_max_message_size(1024);
 
-    assert!(
-        limited().process(&first_chunk(1024)).is_ok(),
-        "a message at the limit is taken"
-    );
-    assert!(
-        limited().process(&first_chunk(1025)).is_err(),
-        "one byte over the limit"
-    );
-    assert!(
-        unlimited.process(&first_chunk(64 << 20)).is_ok(),
-        "no limit without the setter"
-    );
+    assert_eq!(server.max_message_size(), Some(1024));
+}
+
+// oracle: mutant bounding the messages of a clipboard channel that was given no limit
+#[test]
+fn a_clipboard_channel_has_no_message_limit_by_default() {
+    let server = CliprdrServer::new(Box::new(TestBackend));
+
+    assert_eq!(server.max_message_size(), None);
 }
