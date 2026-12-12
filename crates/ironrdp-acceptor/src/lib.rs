@@ -6,7 +6,7 @@ use ironrdp_connector::sspi::credssp::{EarlyUserAuthResult, TsRequest};
 use ironrdp_connector::sspi::{AuthIdentity, KerberosServerConfig, Username};
 use ironrdp_connector::{ServerName, custom_err, general_err, reason_err};
 use ironrdp_core::WriteBuf;
-use tracing::{debug, instrument, trace};
+use tracing::{debug, instrument, trace, warn};
 
 mod channel_connection;
 mod connection;
@@ -19,8 +19,8 @@ mod util;
 pub use ironrdp_connector::sspi::credssp::NStatusCode;
 pub use ironrdp_connector::sspi::{AuthIdentity as CredsspAuthIdentity, UsernameParts};
 pub use ironrdp_connector::{ConnectorError, ConnectorErrorExt, ConnectorResult, DesktopSize};
-use ironrdp_pdu::nego;
 use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
+use ironrdp_pdu::{gcc, nego};
 
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
 pub use self::connection::{
@@ -81,6 +81,33 @@ pub trait ConnectionSetupHandler {
             desktop_size,
         );
         Ok(())
+    }
+
+    /// Picks the monitors the server presents, which the Monitor Layout PDU lists.
+    ///
+    /// Called once, on the initial activation, before [`Self::prepare_capability_exchange`] receives the desktop size.
+    /// `client_monitors` holds the client's [Client Monitor Data (TS_UD_CS_MONITOR), section 2.2.1.3.6], empty when it
+    /// sent none, and `desktop_size` is the size the acceptor would offer.
+    ///
+    /// Returning `None`, the default, keeps that size, and the Monitor Layout PDU lists one primary monitor spanning
+    /// it.
+    /// Returning monitors makes the acceptor offer the desktop they span and list them in the Monitor Layout PDU
+    /// (section 2.2.12.1), in the session's coordinates: 1 to 16 monitors, each at least one pixel wide and high, with
+    /// exactly one primary at (0, 0), spanning 200 to 8192 pixels each way.
+    /// Monitors that break these rules are ignored, as if `None` were returned.
+    /// A Deactivation-Reactivation Sequence lists the same monitors while the server keeps the desktop they span.
+    ///
+    /// The span is the server's to bound: Returning the client's monitors unchanged lets the client pick the
+    /// desktop size within those limits.
+    ///
+    /// [Client Monitor Data (TS_UD_CS_MONITOR), section 2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
+    async fn choose_monitor_layout(
+        &mut self,
+        client_monitors: &[gcc::Monitor],
+        desktop_size: DesktopSize,
+    ) -> Option<Vec<gcc::Monitor>> {
+        let _ = (client_monitors, desktop_size);
+        None
     }
 
     async fn prepare_capability_exchange(&mut self, desktop_size: DesktopSize) -> ConnectorResult<()> {
@@ -307,6 +334,15 @@ where
                 return Err(error);
             }
             acceptor.mark_credentials_handled();
+        }
+        if !acceptor.is_reactivation()
+            && acceptor.is_ready_for_capability_exchange()
+            && let Some(monitors) = credentials_handler
+                .choose_monitor_layout(acceptor.client_monitors(), acceptor.desktop_size())
+                .await
+            && !acceptor.set_monitor_layout(monitors)
+        {
+            warn!("Ignoring a monitor layout that can't be the session's");
         }
         if !acceptor.is_reactivation()
             && !acceptor.is_auto_reconnect_attempt()

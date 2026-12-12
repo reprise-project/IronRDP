@@ -1822,8 +1822,17 @@ fn negotiated_acceptor_expecting(protocol: SecurityProtocol, creds: Option<Crede
 }
 
 fn post_credssp_messages(error_info: Option<ClientEarlyCapabilityFlags>) -> VecDeque<Vec<u8>> {
+    post_credssp_messages_with_monitors(error_info, None)
+}
+
+/// [`post_credssp_messages`], with `monitors` as the client's Client Monitor Data, or no such block when `None`.
+fn post_credssp_messages_with_monitors(
+    error_info: Option<ClientEarlyCapabilityFlags>,
+    monitors: Option<Vec<Monitor>>,
+) -> VecDeque<Vec<u8>> {
     let mut gcc = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     gcc.network = None;
+    gcc.monitor = monitors.map(|monitors| ClientMonitorData { monitors });
     gcc.core.optional_data = ClientCoreOptionalData {
         post_beta2_color_depth: gcc.core.optional_data.post_beta2_color_depth,
         client_product_id: gcc.core.optional_data.client_product_id,
@@ -2780,6 +2789,173 @@ fn monitor_layout_pdu_source_is_zero() {
         panic!("expected a Monitor Layout PDU");
     };
     assert_eq!(share_control.pdu_source, 0);
+}
+
+/// Picks the layout it was built with and records what the acceptor showed it.
+#[derive(Default)]
+struct LayoutChooser {
+    layout: Option<Vec<Monitor>>,
+    shown: Option<(Vec<Monitor>, DesktopSize)>,
+    prepared_size: Option<DesktopSize>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl ConnectionSetupHandler for LayoutChooser {
+    async fn handle_credentials(&mut self, _: Option<ReceivedCredentials>) -> ConnectorResult<()> {
+        Ok(())
+    }
+
+    async fn choose_monitor_layout(
+        &mut self,
+        client_monitors: &[Monitor],
+        desktop_size: DesktopSize,
+    ) -> Option<Vec<Monitor>> {
+        self.shown = Some((client_monitors.to_vec(), desktop_size));
+        self.layout.clone()
+    }
+
+    async fn prepare_capability_exchange(&mut self, desktop_size: DesktopSize) -> ConnectorResult<()> {
+        self.prepared_size = Some(desktop_size);
+        Ok(())
+    }
+}
+
+/// Runs a 1024x768 acceptor for a client that supports the Monitor Layout PDU and sends `client_monitors`, with a setup
+/// handler that picks `layout`. Returns the handler and the monitors the Monitor Layout PDU lists.
+async fn monitor_layout_chosen(
+    client_monitors: Vec<Monitor>,
+    layout: Option<Vec<Monitor>>,
+) -> (LayoutChooser, Option<Vec<Monitor>>) {
+    let mut acceptor = negotiated_acceptor(SecurityProtocol::SSL);
+    let mut handler = LayoutChooser {
+        layout,
+        ..LayoutChooser::default()
+    };
+    let framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: post_credssp_messages_with_monitors(
+            Some(ClientEarlyCapabilityFlags::SUPPORT_MONITOR_LAYOUT_PDU),
+            Some(client_monitors),
+        ),
+        ..HandshakeStream::default()
+    });
+    let outgoing = Rc::clone(&framed.get_inner().0.outgoing);
+
+    // The client sends no Confirm Active, so the handshake stops after the Monitor Layout PDU.
+    let _ = accept_finalize_with(framed, &mut acceptor, &mut handler).await;
+
+    let sent = outgoing.borrow().iter().find_map(|bytes| {
+        let indication = mcs::decode_send_data_indication(bytes).ok()?;
+        match decode_share_control(indication).ok()?.pdu {
+            ShareControlPdu::Data(ShareDataHeader {
+                share_data_pdu: ShareDataPdu::MonitorLayout(layout),
+                ..
+            }) => Some(layout.monitors),
+            _ => None,
+        }
+    });
+    (handler, sent)
+}
+
+const fn monitor(left: i32, top: i32, right: i32, bottom: i32, flags: MonitorFlags) -> Monitor {
+    Monitor {
+        left,
+        top,
+        right,
+        bottom,
+        flags,
+    }
+}
+
+/// Two 1280x720 monitors side by side, the primary on the left.
+const SIDE_BY_SIDE: [Monitor; 2] = [
+    monitor(0, 0, 1279, 719, MonitorFlags::PRIMARY),
+    monitor(1280, 0, 2559, 719, MonitorFlags::empty()),
+];
+
+/// The single primary monitor spanning the 1024x768 desktop of [`monitor_layout_chosen`].
+const DESKTOP_MONITOR: Monitor = monitor(0, 0, 1023, 767, MonitorFlags::PRIMARY);
+
+// oracle: spec MS-RDPBCGR §2.2.12.1 (the Monitor Layout PDU describes the server's session, here one 1024x768 desktop)
+// oracle: mutant listing the client's monitors when the server picked no layout
+#[tokio::test]
+async fn without_a_chosen_layout_the_monitor_layout_is_the_desktop() {
+    let (handler, sent) = monitor_layout_chosen(SIDE_BY_SIDE.to_vec(), None).await;
+
+    // oracle: spec MS-RDPBCGR §2.2.1.3.6 (the Client Monitor Data the client sent)
+    assert_eq!(
+        handler.shown,
+        Some((
+            SIDE_BY_SIDE.to_vec(),
+            DesktopSize {
+                width: 1024,
+                height: 768
+            }
+        ))
+    );
+    assert_eq!(
+        handler.prepared_size,
+        Some(DesktopSize {
+            width: 1024,
+            height: 768
+        })
+    );
+    assert_eq!(sent, Some(vec![DESKTOP_MONITOR]));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.12.1 (the monitorDefArray describes the monitor layout of the session)
+// oracle: mutant the span of the chosen layout not reaching the capability setup that binds the display at it
+#[rstest::rstest]
+#[case::side_by_side(SIDE_BY_SIDE.to_vec(), DesktopSize { width: 2560, height: 720 })]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (monitors left of the primary have negative coordinates)
+#[case::left_of_the_primary(
+    vec![monitor(0, 0, 1279, 1079, MonitorFlags::PRIMARY), monitor(-640, 0, -1, 719, MonitorFlags::empty())],
+    DesktopSize { width: 1920, height: 1080 },
+)]
+#[tokio::test]
+async fn a_chosen_layout_is_offered_and_listed(#[case] layout: Vec<Monitor>, #[case] span: DesktopSize) {
+    let (handler, sent) = monitor_layout_chosen(layout.clone(), Some(layout.clone())).await;
+
+    assert_eq!(handler.prepared_size, Some(span));
+    assert_eq!(sent, Some(layout));
+}
+
+/// A `width` x 200 monitor whose left edge is at `left`.
+const fn strip(left: i32, width: i32, flags: MonitorFlags) -> Monitor {
+    monitor(left, 0, left + width - 1, 199, flags)
+}
+
+// oracle: mutant a fallback other than the offered size and one primary monitor spanning it, such as an empty list
+#[rstest::rstest]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (monitor positions are relative to the primary monitor, so a layout without one describes no session)
+#[case::no_primary(vec![strip(0, 960, MonitorFlags::empty()), strip(960, 960, MonitorFlags::empty())])]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (monitor positions are relative to the one monitor designated the primary)
+#[case::two_primaries(vec![strip(0, 960, MonitorFlags::PRIMARY), strip(0, 960, MonitorFlags::PRIMARY)])]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (the upper-left corner of the primary monitor is always (0, 0))
+#[case::primary_off_the_origin(vec![strip(0, 960, MonitorFlags::empty()), strip(960, 960, MonitorFlags::PRIMARY)])]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (the primary monitor's upper-left corner is (0, 0), so a layout lists a primary)
+#[case::no_monitors(Vec::new())]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6 (monitorCount MUST NOT be greater than 16)
+#[case::seventeen_monitors((0..17).map(|i| strip(i * 200, 200, if i == 0 { MonitorFlags::PRIMARY } else { MonitorFlags::empty() })).collect())]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (right is inclusive, so a monitor ending left of where it starts has no pixels)
+#[case::inverted_horizontally(vec![strip(0, 960, MonitorFlags::PRIMARY), monitor(1920, 0, 1919, 199, MonitorFlags::empty())])]
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (bottom is inclusive, so a monitor ending above where it starts has no pixels)
+#[case::inverted_vertically(vec![strip(0, 960, MonitorFlags::PRIMARY), monitor(0, 200, 959, 199, MonitorFlags::empty())])]
+// oracle: mutant offering a desktop narrower than the 200 pixels the acceptor takes from a client
+#[case::too_narrow(vec![monitor(0, 0, 198, 767, MonitorFlags::PRIMARY)])]
+// oracle: mutant offering a desktop wider than the 8192 pixels the acceptor takes from a client
+#[case::too_wide(vec![strip(0, 4096, MonitorFlags::PRIMARY), strip(4096, 4097, MonitorFlags::empty())])]
+#[tokio::test]
+async fn a_layout_that_cannot_be_the_sessions_is_ignored(#[case] layout: Vec<Monitor>) {
+    let (handler, sent) = monitor_layout_chosen(SIDE_BY_SIDE.to_vec(), Some(layout)).await;
+
+    assert_eq!(
+        handler.prepared_size,
+        Some(DesktopSize {
+            width: 1024,
+            height: 768
+        })
+    );
+    assert_eq!(sent, Some(vec![DESKTOP_MONITOR]));
 }
 
 async fn accept_spnego_credssp(

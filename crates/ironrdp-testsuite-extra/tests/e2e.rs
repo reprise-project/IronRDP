@@ -1394,11 +1394,13 @@ async fn test_deactivation_reactivation() {
 /// Executes the client side of the Deactivation-Reactivation Sequence, after the server's
 /// Deactivate All PDU has been received:
 /// <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432>
+///
+/// Returns the monitors of the Monitor Layout PDU the server sent, if it sent one.
 async fn run_reactivation(
     stage: &mut ActiveStage,
     activation_factory: &connector::connection_activation::ConnectionActivationFactory,
     framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
-) {
+) -> Option<Vec<gcc::Monitor>> {
     debug!("Received Server Deactivate All PDU, executing Deactivation-Reactivation Sequence");
     let mut connection_activation = activation_factory.create();
     let mut buf = pdu::WriteBuf::new();
@@ -1435,7 +1437,7 @@ async fn run_reactivation(
                 pointer_software_rendering,
                 static_channel_chunk_size,
             ));
-            return;
+            return connection_activation.monitor_layout().map(|layout| layout.monitors);
         }
     }
 }
@@ -8565,6 +8567,144 @@ async fn client_session_config_reports_honored_desktop_size(
         panic!("missing session configuration callback");
     };
     assert_eq!(config.desktop_size, Some((expected_width, expected_height)));
+}
+
+/// Two 1280x720 monitors side by side, the primary on the left.
+const SIDE_BY_SIDE: [gcc::Monitor; 2] = [
+    gcc::Monitor {
+        left: 0,
+        top: 0,
+        right: 1279,
+        bottom: 719,
+        flags: gcc::MonitorFlags::PRIMARY,
+    },
+    gcc::Monitor {
+        left: 1280,
+        top: 0,
+        right: 2559,
+        bottom: 719,
+        flags: gcc::MonitorFlags::empty(),
+    },
+];
+
+/// Presents one output per client monitor, laid out as the client's.
+struct OutputPerClientMonitor;
+
+impl server::ConnectionHandler for OutputPerClientMonitor {
+    fn choose_monitor_layout(&mut self, client_monitors: &[gcc::Monitor], _: DesktopSize) -> Option<Vec<gcc::Monitor>> {
+        Some(client_monitors.to_vec())
+    }
+}
+
+/// A client config with the monitors of [`SIDE_BY_SIDE`].
+fn side_by_side_client_config() -> connector::Config {
+    let mut config = default_client_config();
+    config.desktop_size = DesktopSize {
+        width: 2560,
+        height: 720,
+    };
+    config.monitor_layout = Some(gcc::ClientMonitorData {
+        monitors: SIDE_BY_SIDE.to_vec(),
+    });
+    config
+}
+
+#[tokio::test]
+async fn a_client_with_two_monitors_is_offered_the_layout_chosen_for_them() {
+    let (mut server, _display_tx) =
+        handler_server_with_desktop_limit(Box::new(OutputPerClientMonitor), server::ConnectionPolicy::Queue, None);
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(async {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+            let server_addr = local_addr_of(&ev).await;
+            let (_client, result) = connect_client(server_addr, |client_addr| {
+                connector::ClientConnector::new(side_by_side_client_config(), client_addr)
+            })
+            .await;
+            server_task.abort();
+            result
+        })
+        .await;
+
+    // oracle: mutant the span of the chosen layout not reaching the Demand Active PDU, which offers 1024x768
+    assert_eq!(
+        result.desktop_size,
+        DesktopSize {
+            width: 2560,
+            height: 720
+        }
+    );
+    // oracle: spec MS-RDPBCGR §2.2.12.1 (the monitorDefArray describes the monitor layout of the session)
+    assert_eq!(
+        result.monitor_layout.map(|layout| layout.monitors),
+        Some(SIDE_BY_SIDE.to_vec())
+    );
+}
+
+/// A reactivation lists the chosen monitors while the desktop is the size they span, and one monitor otherwise.
+// oracle: mutant listing the chosen monitors for a desktop they don't span, or dropping them at a reactivation
+#[tokio::test]
+async fn a_chosen_layout_is_listed_again_while_the_desktop_is_its_span() {
+    client_server_with_display(
+        |rx| TestDisplay {
+            rx,
+            offers_display_control: true,
+        },
+        None,
+        side_by_side_client_config(),
+        Vec::new(),
+        TestServerOptions {
+            connection_handler: Some(Box::new(OutputPerClientMonitor)),
+            ..Default::default()
+        },
+        |connector| connector,
+        |mut stage, activation_factory, mut framed, display_tx, _| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, 2560, 720);
+            let mut layouts = Vec::new();
+            for size in [(2048, 2048), (2560, 720)] {
+                display_tx
+                    .send(DisplayUpdate::Resize(DesktopSize {
+                        width: size.0,
+                        height: size.1,
+                    }))
+                    .unwrap();
+                loop {
+                    let (action, payload) = framed.read_pdu().await.expect("valid PDU");
+                    let outputs = stage
+                        .process(&mut image, action, &payload, None)
+                        .expect("stage process");
+                    if outputs
+                        .iter()
+                        .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
+                    {
+                        layouts.push(run_reactivation(&mut stage, &activation_factory, &mut framed).await);
+                        break;
+                    }
+                }
+            }
+
+            assert_eq!(
+                layouts,
+                [
+                    Some(vec![gcc::Monitor {
+                        left: 0,
+                        top: 0,
+                        right: 2047,
+                        bottom: 2047,
+                        flags: gcc::MonitorFlags::PRIMARY,
+                    }]),
+                    Some(SIDE_BY_SIDE.to_vec()),
+                ]
+            );
+            (stage, framed)
+        },
+    )
+    .await;
 }
 
 fn assert_handler_cause(error: connector::ConnectorError) {

@@ -273,7 +273,8 @@ pub struct ConnectionInfo {
     /// See [`ironrdp_acceptor::AcceptorResult::client_monitors`]. Taken from the
     /// GCC Client Monitor Data (MS-RDPBCGR 2.2.1.3.6), not Client Core Data, and
     /// empty when the client sent none. It doesn't change the Monitor Layout PDU
-    /// the acceptor sends, which still describes one monitor.
+    /// the acceptor sends, which describes one monitor unless
+    /// [`ConnectionHandler::choose_monitor_layout`] picks the monitors the server presents.
     pub client_monitors: Vec<ironrdp_pdu::gcc::Monitor>,
     /// See [`ironrdp_acceptor::AcceptorResult::routing_token`].
     pub routing_token: Option<String>,
@@ -400,6 +401,7 @@ pub trait ConnectionHandler: Send {
     /// By default, it is the display handler's initial size.
     /// With [`RdpServerBuilder::with_honor_client_desktop_size`] enabled, a valid client request from
     /// Client Core Data is adopted after clamping to the configured maximum.
+    /// [`Self::choose_monitor_layout`] may then lay the desktop out on monitors of its own size.
     /// Return an error to stop connection setup.
     /// A callback error closes the transport without sending an access-denied PDU.
     ///
@@ -422,6 +424,26 @@ pub trait ConnectionHandler: Send {
         _desktop_size: DesktopSize,
     ) -> ServerResult<()> {
         Ok(())
+    }
+
+    /// Picks the monitors the server presents, from the client's monitors.
+    ///
+    /// Called once per connection, after [`Self::on_client_session_config`] and before capability exchange.
+    /// `client_monitors` holds the client's [Client Monitor Data (TS_UD_CS_MONITOR), section 2.2.1.3.6], empty when
+    /// it sent none, and `desktop_size` is the size the acceptor would offer.
+    /// Returning `None`, the default, keeps that size and a Monitor Layout PDU with one monitor spanning it.
+    /// Returned monitors make the acceptor offer the desktop they span and list them in the Monitor Layout PDU; see
+    /// [`ironrdp_acceptor::ConnectionSetupHandler::choose_monitor_layout`] for the layouts it takes.
+    /// The display handler's [`RdpServerDisplay::request_initial_size`] then receives the size the client confirms.
+    ///
+    /// [Client Monitor Data (TS_UD_CS_MONITOR), section 2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
+    fn choose_monitor_layout(
+        &mut self,
+        client_monitors: &[ironrdp_pdu::gcc::Monitor],
+        desktop_size: DesktopSize,
+    ) -> Option<Vec<ironrdp_pdu::gcc::Monitor>> {
+        let _ = (client_monitors, desktop_size);
+        None
     }
 
     /// Called once per connection, after credential and auto-reconnect
@@ -7263,6 +7285,17 @@ impl ConnectionSetupHandler for RdpServer {
 
     async fn handle_credentials(&mut self, credentials: Option<ReceivedCredentials>) -> Result<(), ConnectorError> {
         self.prepare_authenticated_connection(credentials).await
+    }
+
+    async fn choose_monitor_layout(
+        &mut self,
+        client_monitors: &[ironrdp_pdu::gcc::Monitor],
+        desktop_size: DesktopSize,
+    ) -> Option<Vec<ironrdp_pdu::gcc::Monitor>> {
+        with_connection_handler(self.connection_handler.as_ref(), |handler| {
+            handler.choose_monitor_layout(client_monitors, desktop_size)
+        })
+        .flatten()
     }
 
     async fn prepare_capability_exchange(&mut self, desktop_size: DesktopSize) -> Result<(), ConnectorError> {

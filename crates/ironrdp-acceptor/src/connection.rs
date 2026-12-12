@@ -40,6 +40,30 @@ struct CredentialIdentity<'a> {
     domain: Option<&'a str>,
 }
 
+/// The desktop size `monitors` span when they can be the session's layout in the Monitor Layout PDU: 1 to 16
+/// monitors (MS-RDPBCGR 2.2.1.3.6), each at least one pixel wide and high, exactly one of them primary and that one at
+/// (0, 0) (2.2.1.3.6.1), spanning a desktop size [`validate_desktop_size`] accepts.
+fn session_layout_size(monitors: &[gcc::Monitor]) -> Option<DesktopSize> {
+    let mut primaries = monitors.iter().filter(|m| m.flags.contains(gcc::MonitorFlags::PRIMARY));
+    let one_primary_at_origin = matches!(
+        (primaries.next(), primaries.next()),
+        (Some(primary), None) if primary.left == 0 && primary.top == 0
+    );
+    if !(1..=gcc::MONITOR_COUNT_MAX).contains(&monitors.len())
+        || monitors.iter().any(|m| m.right < m.left || m.bottom < m.top)
+        || !one_primary_at_origin
+    {
+        return None;
+    }
+
+    let span = |start: fn(&gcc::Monitor) -> i32, end: fn(&gcc::Monitor) -> i32| {
+        let first = monitors.iter().map(start).min()?;
+        let last = monitors.iter().map(end).max()?;
+        u16::try_from(i64::from(last) - i64::from(first) + 1).ok()
+    };
+    validate_desktop_size(span(|m| m.left, |m| m.right)?, span(|m| m.top, |m| m.bottom)?)
+}
+
 fn split_down_level_logon_name(s: &str) -> Option<(&str, &str)> {
     let (domain, username) = s.split_once('\\')?;
     if domain.is_empty() || username.is_empty() {
@@ -144,6 +168,9 @@ pub struct Acceptor {
     multitransport_flags: Option<gcc::MultiTransportFlags>,
     early_capability_flags: gcc::ClientEarlyCapabilityFlags,
     client_monitors: Vec<gcc::Monitor>,
+    /// The monitors the Monitor Layout PDU lists while they span the desktop size, set through
+    /// [`ConnectionSetupHandler::choose_monitor_layout`](crate::ConnectionSetupHandler::choose_monitor_layout).
+    monitor_layout: Option<Vec<gcc::Monitor>>,
     routing_token: Option<String>,
     client_cluster_data: Option<gcc::ClientClusterData>,
     password_cookie: Option<PasswordCookie>,
@@ -445,8 +472,9 @@ pub struct AcceptorResult {
     /// This is the client's layout, in the client's coordinates. It does not
     /// change what the acceptor announces back: the Monitor Layout PDU
     /// (section 2.2.12.1, sent when the client supports it) describes the
-    /// server's session and still lists one monitor spanning the desktop size,
-    /// whatever the server presents.
+    /// server's session and lists one monitor spanning the desktop size,
+    /// unless the server picks the monitors it presents with
+    /// [`ConnectionSetupHandler::choose_monitor_layout`](crate::ConnectionSetupHandler::choose_monitor_layout).
     pub client_monitors: Vec<gcc::Monitor>,
     /// Multitransport (MS-RDPEMT) capability flags announced by the client in
     /// its GCC `MultiTransportChannelData` block (section 2.2.1.3.8).
@@ -544,6 +572,7 @@ impl Acceptor {
             multitransport_flags: None,
             early_capability_flags: gcc::ClientEarlyCapabilityFlags::empty(),
             client_monitors: Vec::new(),
+            monitor_layout: None,
             routing_token: None,
             client_cluster_data: None,
             password_cookie: None,
@@ -862,6 +891,7 @@ impl Acceptor {
             multitransport_flags: consumed.multitransport_flags,
             early_capability_flags: consumed.early_capability_flags,
             client_monitors: consumed.client_monitors,
+            monitor_layout: consumed.monitor_layout,
             routing_token: consumed.routing_token,
             client_cluster_data: consumed.client_cluster_data,
             password_cookie: consumed.password_cookie,
@@ -961,6 +991,24 @@ impl Acceptor {
 
     pub(crate) fn desktop_size(&self) -> DesktopSize {
         self.desktop_size
+    }
+
+    /// Offers the desktop `monitors` span in the Demand Active PDU and lists them in the Monitor Layout PDU, or returns
+    /// `false` and changes nothing when they can't be the session's layout.
+    ///
+    /// Takes effect only before the acceptor leaves [`AcceptorState::CapabilitiesSendServer`].
+    pub(crate) fn set_monitor_layout(&mut self, monitors: Vec<gcc::Monitor>) -> bool {
+        let Some(size) = session_layout_size(&monitors) else {
+            return false;
+        };
+        self.desktop_size = size;
+        set_bitmap_desktop_size(&mut self.server_capabilities, size);
+        self.monitor_layout = Some(monitors);
+        true
+    }
+
+    pub(crate) fn client_monitors(&self) -> &[gcc::Monitor] {
+        &self.client_monitors
     }
 
     pub(crate) fn is_reactivation(&self) -> bool {
@@ -1880,15 +1928,20 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::MonitorLayoutSend { channels } => {
+                // A reactivation keeps the layout only while the desktop it was set for is the session's.
+                let monitors = match self.monitor_layout.as_ref() {
+                    Some(layout) if session_layout_size(layout) == Some(self.desktop_size) => layout.clone(),
+                    _ => vec![gcc::Monitor {
+                        left: 0,
+                        top: 0,
+                        right: i32::from(self.desktop_size.width) - 1,
+                        bottom: i32::from(self.desktop_size.height) - 1,
+                        flags: gcc::MonitorFlags::PRIMARY,
+                    }],
+                };
                 let monitor_layout =
                     rdp::headers::ShareDataPdu::MonitorLayout(rdp::finalization_messages::MonitorLayoutPdu {
-                        monitors: vec![gcc::Monitor {
-                            left: 0,
-                            top: 0,
-                            right: i32::from(self.desktop_size.width) - 1,
-                            bottom: i32::from(self.desktop_size.height) - 1,
-                            flags: gcc::MonitorFlags::PRIMARY,
-                        }],
+                        monitors,
                     });
 
                 debug!(message = ?monitor_layout, "Send");
