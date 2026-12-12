@@ -83,7 +83,7 @@ async fn assert_pending(future: Pin<&mut impl Future>) {
 async fn drain_write<T>(
     peer: &mut tokio::io::DuplexStream,
     bytes: &mut Vec<u8>,
-    mut dispatch: Pin<&mut impl Future<Output = ironrdp_server::ServerResult<T>>>,
+    mut dispatch: Pin<&mut impl Future<Output = ServerResult<T>>>,
 ) -> T {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
