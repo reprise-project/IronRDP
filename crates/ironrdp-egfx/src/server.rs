@@ -3715,7 +3715,7 @@ impl DvcProcessor for GraphicsPipelineServer {
         // PROTOCOL COMPLIANCE: client-bound PDU types per MS-RDPEGFX 2.2:
         // CapabilitiesAdvertise (2.2.1.1), FrameAcknowledge (2.2.4.3),
         // QoeFrameAcknowledge (2.2.4.4), CacheImportOffer (2.2.2.16).
-        // Anything else lands in the `_` arm as `warn!("Unhandled")`.
+        // Anything else lands in the `_` arm as `debug!("Unhandled")`.
         let pdu_kind = match &pdu {
             GfxPdu::CapabilitiesAdvertise(_) => "CapabilitiesAdvertise",
             GfxPdu::FrameAcknowledge(_) => "FrameAcknowledge",
