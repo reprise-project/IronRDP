@@ -6462,16 +6462,13 @@ async fn an_auto_reconnect_packet_to_a_server_without_a_cookie_has_its_credentia
                 let _ = Box::pin(server.run_connection(stream)).await;
             });
             let client = tokio::task::spawn_local(async move {
-                let cookie = ServerAutoReconnect {
-                    logon_id: 1,
-                    random_bits: [0x5a; 16],
-                };
                 let mut config = default_client_config();
                 config.enable_credssp = false;
                 connect_client_with(
                     server_addr,
                     |client_addr| {
-                        connector::ClientConnector::new(config, client_addr).with_auto_reconnect_cookie(cookie)
+                        connector::ClientConnector::new(config, client_addr)
+                            .with_auto_reconnect_cookie(stale_auto_reconnect_cookie())
                     },
                     |stream| {
                         ClientFrameRewrite::new(
@@ -6491,6 +6488,7 @@ async fn an_auto_reconnect_packet_to_a_server_without_a_cookie_has_its_credentia
         .await;
 
     assert!(!connected, "the refused login does not connect");
+    // oracle: spec MS-RDPBCGR §3.3.5.3.11 (the Client Info credentials are used when logon with the cookie fails)
     assert_eq!(checks.load(Ordering::SeqCst), 1, "the credentials were checked");
     assert!(
         !confirmed_active.load(Ordering::SeqCst),
