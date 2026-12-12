@@ -2105,7 +2105,8 @@ struct PendingConnection {
     security: RdpServerSecurity,
     acceptor: Acceptor,
     credentials_handler: ServerCredentialsHandler,
-    negotiation_timeout: Duration,
+    /// The embedder's negotiation timeout, or `None` for [`NEGOTIATION_TIMEOUT`].
+    negotiation_timeout: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -2189,7 +2190,7 @@ impl PendingConnection {
             security,
             acceptor,
             credentials_handler,
-            negotiation_timeout: NEGOTIATION_TIMEOUT,
+            negotiation_timeout: None,
         }
     }
 
@@ -2215,7 +2216,7 @@ impl PendingConnection {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        let timeout = self.negotiation_timeout;
+        let timeout = self.negotiation_timeout.unwrap_or(NEGOTIATION_TIMEOUT);
         match tokio::time::timeout(timeout, self.negotiate_and_authenticate_unbounded(stream, tls)).await {
             Ok(result) => result,
             Err(_) => {
@@ -2853,9 +2854,6 @@ where
             ..ServerCredentialsHandler::default()
         },
     );
-    if let Some(timeout) = ctx.opts.negotiation_timeout {
-        pending.negotiation_timeout = timeout;
-    }
     refuse_logon_if_asked(&mut pending, ctx.connection_handler.as_ref(), peer);
     pending.acceptor.set_credssp_backend(ctx.credssp_backend);
     #[cfg(feature = "egfx")]
@@ -3995,9 +3993,7 @@ impl RdpServer {
                 ..ServerCredentialsHandler::default()
             },
         );
-        if let Some(timeout) = self.opts.negotiation_timeout {
-            pending.negotiation_timeout = timeout;
-        }
+        pending.negotiation_timeout = self.opts.negotiation_timeout;
         pending.acceptor.set_credssp_backend(self.credssp_backend);
         refuse_logon_if_asked(&mut pending, self.connection_handler.as_ref(), peer);
         // The response that advertises the graphics pipeline goes out before any channel is attached, so only the
