@@ -6,8 +6,8 @@ use ironrdp_displaycontrol::pdu::{
     DisplayControlCapabilities, DisplayControlMonitorLayout, DisplayControlPdu, MonitorLayoutEntry,
 };
 use ironrdp_displaycontrol::server::DisplayControlServer;
-use ironrdp_dvc::DrdynvcServer;
 use ironrdp_dvc::pdu::{ClosePdu, CreateResponsePdu, CreationStatus, DataPdu, DrdynvcClientPdu, DrdynvcDataPdu};
+use ironrdp_dvc::{DrdynvcServer, DvcProcessor as _};
 use ironrdp_pdu::Action;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
@@ -277,18 +277,15 @@ fn closing_advanced_input_returns_the_mouse_to_core_input() {
     );
 }
 
+// oracle: mutant leaving AInputHandler without a 4 KiB DVC message size bound.
 #[test]
-fn advanced_input_and_display_control_reassemble_a_bounded_message() {
-    use ironrdp_dvc::DvcProcessor as _;
+fn advanced_input_bounds_inbound_dvc_messages() {
+    assert_eq!(AInputHandler::new().max_message_size(), Some(4 * 1024));
+}
 
-    let limits = [
-        ("ainput", AInputHandler::new().max_message_size()),
-        (
-            "displaycontrol",
-            DisplayControlServer::new(DisplayControlCapabilities::single_monitor()).max_message_size(),
-        ),
-    ];
-    for (channel, limit) in limits {
-        assert!(limit.is_some(), "{channel} has no reassembly limit");
-    }
+// oracle: mutant leaving DisplayControlServer without a 64 KiB DVC message size bound.
+#[test]
+fn display_control_bounds_inbound_dvc_messages() {
+    let server = DisplayControlServer::new(DisplayControlCapabilities::single_monitor());
+    assert_eq!(server.max_message_size(), Some(64 * 1024));
 }

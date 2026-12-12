@@ -682,17 +682,11 @@ fn closing_the_dynamic_channel_stops_the_stream_once() {
     assert_eq!(rec.lock().expect("poisoned").stop_calls, 1);
 }
 
+// oracle: mutant leaving RdpsndServer or RdpsndDvcServer without a 256 KiB message size bound.
 #[test]
-fn static_and_dynamic_servers_reassemble_a_bounded_message() {
-    let handler = || {
-        Box::new(FakeHandler {
-            formats: vec![fmt(WaveFormat::PCM, 44100)],
-            rec: Arc::new(Mutex::new(Recording::default())),
-            start_ok: true,
-        })
-    };
-    let (_, dynamic) = RdpsndServer::new_dynamic(handler());
+fn rdpsnd_servers_bound_inbound_messages() {
+    let (rdpsnd, dvc) = dynamic_server(&Arc::new(Mutex::new(Recording::default())));
 
-    assert!(RdpsndServer::new(handler()).max_message_size().is_some());
-    assert!(dynamic.max_message_size().is_some());
+    assert_eq!(rdpsnd.max_message_size(), Some(256 * 1024));
+    assert_eq!(dvc.max_message_size(), Some(256 * 1024));
 }
