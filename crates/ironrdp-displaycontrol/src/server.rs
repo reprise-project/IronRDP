@@ -1,7 +1,7 @@
 use ironrdp_core::{decode, impl_as_any};
 use ironrdp_dvc::{DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::{PduResult, decode_err};
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::CHANNEL_NAME;
 use crate::pdu::{DisplayControlCapabilities, DisplayControlMonitorLayout, DisplayControlPdu};
@@ -53,7 +53,8 @@ impl DvcProcessor for DisplayControlServer {
         Some(MAX_MESSAGE_SIZE)
     }
 
-    fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        info!(channel_id, capabilities = ?self.capabilities, "Display Control channel opened");
         let pdu: DisplayControlPdu = self.capabilities.into();
 
         Ok(vec![Box::new(pdu)])
