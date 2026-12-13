@@ -1704,6 +1704,7 @@ impl Sequence for Acceptor {
                     .filter(|_| self.multitransport_flags.is_some());
 
                 let server_blocks = create_gcc_blocks(
+                    server_version(self.client_version),
                     self.io_channel_id,
                     channel_ids.clone(),
                     requested_protocol,
@@ -2223,7 +2224,18 @@ impl Sequence for Acceptor {
     }
 }
 
+/// The RDP version the Server Core Data announces: the client's, between RDP 5.0-8.1 and 10.11.
+///
+/// mstsc resizes a windowed session over Display Control only for a server announcing RDP 10.
+/// RDP 10.12 is left out, since it promises relative mouse input ([MS-RDPBCGR] 2.2.7.1.6).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b3bc76ae-9ee5-454f-b197-ede845ca69cc
+fn server_version(client: gcc::RdpVersion) -> gcc::RdpVersion {
+    gcc::RdpVersion(client.0.clamp(gcc::RdpVersion::V5_PLUS.0, gcc::RdpVersion::V10_11.0))
+}
+
 fn create_gcc_blocks(
+    version: gcc::RdpVersion,
     io_channel: u16,
     channel_ids: Vec<u16>,
     requested: SecurityProtocol,
@@ -2233,7 +2245,7 @@ fn create_gcc_blocks(
 ) -> gcc::ServerGccBlocks {
     gcc::ServerGccBlocks {
         core: gcc::ServerCoreData {
-            version: gcc::RdpVersion::V5_PLUS,
+            version,
             optional_data: gcc::ServerCoreOptionalData {
                 client_requested_protocols: Some(requested),
                 early_capability_flags: skip_channel_join
@@ -2268,6 +2280,32 @@ mod tests {
             username: username.to_owned(),
             password: "secret".to_owned(),
             domain: None,
+        }
+    }
+
+    #[test]
+    fn server_core_data_announces_the_clients_version_from_rdp_5_to_10_11() {
+        use gcc::RdpVersion;
+        for (client, announced) in [
+            (RdpVersion::V4, RdpVersion::V5_PLUS),
+            (RdpVersion::V5_PLUS, RdpVersion::V5_PLUS),
+            (RdpVersion::V10, RdpVersion::V10),
+            (RdpVersion::V10_7, RdpVersion::V10_7),
+            (RdpVersion::V10_11, RdpVersion::V10_11),
+            (RdpVersion::V10_12, RdpVersion::V10_11),
+            (RdpVersion(0x0008_0012), RdpVersion::V10_11),
+            (RdpVersion(0), RdpVersion::V5_PLUS),
+        ] {
+            let blocks = create_gcc_blocks(
+                server_version(client),
+                1003,
+                Vec::new(),
+                SecurityProtocol::SSL,
+                false,
+                None,
+                None,
+            );
+            assert_eq!(blocks.core.version, announced, "a client announcing {client:?}");
         }
     }
 

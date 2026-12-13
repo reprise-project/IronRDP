@@ -174,7 +174,7 @@ async fn server_handle_set_credentials_applies_to_the_next_connection() {
         .expect("credential updates and shutdown must finish");
 }
 
-// oracle: the acceptor's Server Core Data announces RdpVersion::V5_PLUS (ironrdp-acceptor connection.rs)
+// oracle: the acceptor's Server Core Data announces the client's RdpVersion::V5_PLUS back (ironrdp-acceptor connection.rs)
 // oracle: mutant dropping the server RDP version between the Basic Settings Exchange and ConnectionResult
 #[tokio::test]
 async fn connection_result_reports_the_rdp_version_the_server_announced() {
