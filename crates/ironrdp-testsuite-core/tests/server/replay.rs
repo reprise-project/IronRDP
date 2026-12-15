@@ -1,4 +1,5 @@
-use ironrdp_acceptor::{Acceptor, CredentialOrigin, DesktopSize, ReplayStep};
+use ironrdp_acceptor::{Acceptor, CredentialOrigin, CredsspAuthIdentity, DesktopSize, ReplayStep};
+use ironrdp_connector::sspi::Username;
 use ironrdp_connector::{ClientConnector, Credentials, Sequence as _};
 use ironrdp_core::WriteBuf;
 use ironrdp_pdu::PduHint;
@@ -134,6 +135,27 @@ fn credssp_done_with_gives_the_handler_the_user() {
     assert_eq!(received.credentials.username, "anna");
     assert_eq!(received.credentials.password, "");
     assert_eq!(received.origin, CredentialOrigin::CredSspDelegated);
+}
+
+/// A resumed HYBRID connection runs no CredSSP, so marking it done drops both credential lists.
+#[test]
+fn credssp_done_drops_the_credential_lists() {
+    let record = steps(&record(&mut acceptor(SecurityProtocol::HYBRID), &mut client(true)));
+
+    let mut replayed = acceptor(SecurityProtocol::HYBRID);
+    replayed.set_credential_list(vec![ironrdp_pdu::rdp::client_info::Credentials {
+        username: "anna".to_owned(),
+        password: "secret".to_owned(),
+        domain: None,
+    }]);
+    replayed.set_credssp_users(vec![CredsspAuthIdentity {
+        username: Username::new("anna", None).unwrap(),
+        password: "secret".to_owned().into(),
+    }]);
+    replayed.replay(&record).unwrap();
+
+    assert!(!replayed.__test_holds_credential_list(), "credential list after replay");
+    assert!(!replayed.__test_holds_credssp_users(), "CredSSP user list after replay");
 }
 
 #[test]

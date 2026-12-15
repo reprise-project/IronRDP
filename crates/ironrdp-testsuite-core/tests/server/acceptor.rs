@@ -3820,7 +3820,16 @@ async fn accept_credssp_from_user_list(
     username: &str,
     password: &str,
 ) -> (ConnectorResult<()>, Acceptor, Vec<Vec<u8>>) {
-    let mut acceptor = acceptor_with_credssp_users();
+    accept_bare_ntlm_credssp(acceptor_with_credssp_users(), username, password).await
+}
+
+/// Runs CredSSP for a bare NTLM client as `username`/`password` against `acceptor`.
+/// Returns the result, the acceptor and the frames it wrote.
+async fn accept_bare_ntlm_credssp(
+    mut acceptor: Acceptor,
+    username: &str,
+    password: &str,
+) -> (ConnectorResult<()>, Acceptor, Vec<Vec<u8>>) {
     let public_key = vec![0x42; 32];
     let (mut client, request) = CredsspSequence::init(
         ironrdp_connector::Credentials::UsernamePassword {
@@ -3920,6 +3929,45 @@ async fn credssp_drops_the_user_list_when_it_ends(
     assert!(
         !acceptor.__test_holds_credssp_users(),
         "the acceptor holds no user list after CredSSP"
+    );
+}
+
+/// With both lists set, CredSSP checks the user list alone and drops both when it ends.
+#[rstest::rstest]
+#[case::listed_user("bert", "bert-rd-pass", true)]
+#[case::credential_list_account("bob", "hunter2", false)]
+#[tokio::test]
+async fn credssp_with_both_lists_checks_the_user_list_and_drops_both(
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] accepted: bool,
+) {
+    let mut acceptor = acceptor_with_credssp_users();
+    acceptor.set_credential_list(two_accounts());
+
+    let (result, acceptor, _) = accept_bare_ntlm_credssp(acceptor, username, password).await;
+
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+    assert!(!acceptor.__test_holds_credssp_users(), "user list after CredSSP");
+    assert!(
+        !acceptor.__test_holds_credential_list(),
+        "credential list after CredSSP"
+    );
+}
+
+#[tokio::test]
+async fn credssp_refused_logon_drops_the_user_list() {
+    let mut acceptor = acceptor_with_credssp_users();
+    acceptor.refuse_logon(NStatusCode::ACCOUNT_LOCKED_OUT);
+
+    let (result, acceptor, outgoing) = accept_bare_ntlm_credssp(acceptor, "bert", "bert-rd-pass").await;
+
+    assert!(result.is_err(), "a refused logon fails CredSSP");
+    let ts_request = TsRequest::from_buffer(outgoing.last().unwrap()).unwrap();
+    assert_eq!(ts_request.error_code, Some(NStatusCode::ACCOUNT_LOCKED_OUT));
+    assert!(
+        !acceptor.__test_holds_credssp_users(),
+        "user list after a refused logon"
     );
 }
 
