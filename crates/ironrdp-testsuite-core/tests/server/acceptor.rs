@@ -2935,10 +2935,38 @@ fn edit_ts_request(message: &mut Vec<u8>, edit: impl FnOnce(&mut TsRequest)) {
     request.encode_ts_request(message).unwrap();
 }
 
+fn find_once(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut found = haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, window)| *window == needle)
+        .map(|(at, _)| at);
+    let at = found.next().expect("the message holds the pattern");
+    assert!(found.next().is_none(), "the message holds the pattern once");
+    at
+}
+
+/// Clears the MIC bit of the MsvAvFlags AV pair in the client's NTLMv2 response ([MS-NLMP] 2.2.2.1), keeping every
+/// length, so that the AUTHENTICATE no longer says it carries a MIC.
+fn clear_mic_flag(message: &mut [u8]) {
+    const AV_FLAGS_WITH_MIC: [u8; 8] = [0x06, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00];
+    let at = find_once(message, &AV_FLAGS_WITH_MIC);
+    message[at + 4] = 0;
+}
+
+/// Clears NTLMSSP_NEGOTIATE_TARGET_INFO (0x0080_0000) in the AUTHENTICATE's NegotiateFlags, the u32 at offset 60
+/// ([MS-NLMP] 2.2.1.3, 2.2.2.5), so that the 16 bytes after the Version are no longer read as a MIC.
+fn clear_target_info_flag(message: &mut [u8]) {
+    let at = find_once(message, b"NTLMSSP\0\x03\0\0\0");
+    message[at + 62] &= !0x80;
+}
+
 /// A change to the client's messages, made before the server reads them.
 #[derive(Clone, Copy, Debug)]
 enum Alteration {
     None,
+    AuthenticateWithoutMicFlag,
+    AuthenticateWithoutTargetInfo,
     PublicKeyProofEmpty,
     PublicKeyProofCutTo15Bytes,
     PublicKeyProofAltered,
@@ -2949,6 +2977,8 @@ impl Alteration {
     /// Rewrites client message `step`, numbered from 0, before the server reads it.
     fn apply(self, step: usize, message: &mut Vec<u8>) {
         match (self, step) {
+            (Self::AuthenticateWithoutMicFlag, 1) => clear_mic_flag(message),
+            (Self::AuthenticateWithoutTargetInfo, 1) => clear_target_info_flag(message),
             (Self::PublicKeyProofEmpty, 1) => {
                 edit_ts_request(message, |request| request.pub_key_auth.as_mut().unwrap().clear());
             }
@@ -2973,6 +3003,13 @@ impl Alteration {
 #[case::unknown_user(Wrapping::Bare, "bob", "secret", Alteration::None, sspi::ErrorKind::LogonDenied)]
 #[case::spnego_wrong_password(Wrapping::Spnego, "alice", "wrong", Alteration::None, sspi::ErrorKind::LogonDenied)]
 #[case::spnego_unknown_user(Wrapping::Spnego, "bob", "secret", Alteration::None, sspi::ErrorKind::NoCredentials)]
+#[case::wrong_password_without_mic(
+    Wrapping::Bare,
+    "alice",
+    "wrong",
+    Alteration::AuthenticateWithoutMicFlag,
+    sspi::ErrorKind::InvalidToken
+)]
 #[case::public_key_proof_empty(
     Wrapping::Bare,
     "alice",
@@ -3016,6 +3053,23 @@ fn credssp_answers_every_failure_after_the_authenticate_alike(
     assert_eq!(reply, logon_failure_answer());
     // oracle: mutant answering every failure alike and losing the server's reason with it.
     assert_eq!(sspi_error_kind(&error), Some(reason));
+}
+
+/// The server's CHALLENGE carries MsvAvTimestamp, so an NTLMv2 client must send a MIC ([MS-NLMP] 3.1.5.1.2), which
+/// authenticates the NEGOTIATE and CHALLENGE. One without a MIC is refused even with the right password.
+#[rstest::rstest]
+fn credssp_refuses_an_authenticate_without_a_mic(
+    #[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping,
+    #[values(Alteration::AuthenticateWithoutMicFlag, Alteration::AuthenticateWithoutTargetInfo)] alteration: Alteration,
+) {
+    let exchange = hand_driven_credssp(wrapping, "alice", "secret", alteration);
+
+    // oracle: spec MS-NLMP §3.1.5.1.2 and §3.2.5.1.2: with MsvAvTimestamp in the CHALLENGE the client provides a MIC.
+    let Exchange::Refused { reply, error } = exchange else {
+        panic!("an AUTHENTICATE without a MIC should be refused");
+    };
+    assert_eq!(reply, logon_failure_answer());
+    assert_eq!(sspi_error_kind(&error), Some(sspi::ErrorKind::InvalidToken));
 }
 
 /// The right password over either framing still logs on.

@@ -91,6 +91,46 @@ fn ntlm_authenticate(nego_token: &[u8]) -> Option<Cow<'_, [u8]>> {
     (message.starts_with(NTLM_SIGNATURE) && message.get(8..12) == Some(&[3, 0, 0, 0])).then_some(message)
 }
 
+/// Whether sspi checks a MIC in an AUTHENTICATE ([MS-NLMP] 2.2.1.3, 2.2.2.1).
+///
+/// sspi reads the MIC only when NTLMSSP_NEGOTIATE_TARGET_INFO is set, and checks it only when the first MsvAvFlags
+/// pair in the NTLMv2 response has its MIC bit.
+fn carries_mic(message: &[u8]) -> bool {
+    const NEGOTIATE_TARGET_INFO: u32 = 0x0080_0000;
+    const AV_FLAGS: u16 = 6;
+    const AV_FLAG_MIC: u32 = 0x2;
+    /// NTProofStr and the fixed fields of NTLMv2_CLIENT_CHALLENGE before its AvPairs ([MS-NLMP] 2.2.2.7, 2.2.2.8).
+    const AV_PAIRS_OFFSET: usize = 16 + 28;
+
+    fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?))
+    }
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    }
+
+    let mic_flag = || -> Option<bool> {
+        if u32_at(message, 60)? & NEGOTIATE_TARGET_INFO == 0 {
+            return Some(false);
+        }
+        let length = usize::from(u16_at(message, 20)?);
+        let offset = usize::try_from(u32_at(message, 24)?).ok()?;
+        let response = message.get(offset..offset.checked_add(length)?)?;
+        let mut av_pairs = response.get(AV_PAIRS_OFFSET..)?;
+        while !av_pairs.is_empty() {
+            let id = u16_at(av_pairs, 0)?;
+            let length = usize::from(u16_at(av_pairs, 2)?);
+            let value = av_pairs.get(4..4 + length)?;
+            if id == AV_FLAGS {
+                return Some(value.len() == 4 && u32_at(value, 0)? & AV_FLAG_MIC != 0);
+            }
+            av_pairs = &av_pairs[4 + length..];
+        }
+        Some(false)
+    };
+    mic_flag().unwrap_or(false)
+}
+
 /// A generator that ends at once with `error`, for a request refused before sspi reads it.
 fn refused<'a>(error: sspi::Error) -> CredsspProcessGenerator<'a> {
     Generator::new(move |_| async move {
@@ -380,10 +420,21 @@ impl<'a> CredsspSequence<'a> {
         }
 
         // Like sspi's own parsing, which runs inside the generator, a panic here must not end the process.
-        if std::panic::catch_unwind(|| request.nego_tokens.as_deref().and_then(ntlm_authenticate).is_some())
-            .unwrap_or(true)
-        {
+        let authenticate = std::panic::catch_unwind(|| {
+            let authenticate = ntlm_authenticate(request.nego_tokens.as_deref()?)?;
+            Some(carries_mic(&authenticate))
+        })
+        .unwrap_or(Some(false));
+        if let Some(carries_mic) = authenticate {
             self.authenticate_received = true;
+            // sspi's CHALLENGE carries MsvAvTimestamp, so every NTLMv2 client sends a MIC ([MS-NLMP] 3.1.5.1.2).
+            // Without the MIC nothing authenticates the NEGOTIATE and CHALLENGE, so their flags could be changed in transit.
+            if !carries_mic {
+                return refused(sspi::Error::new(
+                    sspi::ErrorKind::InvalidToken,
+                    "the NTLM AUTHENTICATE carries no MIC",
+                ));
+            }
         }
 
         // sspi 0.24 splits pubKeyAuth at the signature size without checking its length, and panics on a shorter one.
