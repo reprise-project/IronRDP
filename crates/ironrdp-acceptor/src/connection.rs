@@ -1340,7 +1340,8 @@ impl Acceptor {
         self.credentials_handled = false;
     }
 
-    /// Moves past CredSSP and drops the accepted credentials, which a CredSSP exchange run elsewhere did not use.
+    /// Moves past CredSSP and drops the accepted credentials and the CredSSP user list, which a CredSSP exchange run
+    /// elsewhere did not use.
     ///
     /// # Panics
     ///
@@ -1348,6 +1349,7 @@ impl Acceptor {
     pub fn mark_credssp_as_done(&mut self) {
         assert!(self.should_perform_credssp());
         self.creds = None;
+        self.credssp_users = None;
         let res = self
             .step(&[], None, &mut WriteBuf::new())
             .expect("transition to next state");
