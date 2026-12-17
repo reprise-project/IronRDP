@@ -4184,6 +4184,7 @@ impl RdpServer {
         }
         acceptor.set_honor_client_desktop_size(self.opts.honor_client_desktop_size);
         acceptor.set_honor_client_monitor_layout(self.opts.honor_client_monitor_layout);
+        acceptor.set_accept_auto_reconnect(self.takes_auto_reconnect_attempts());
         // Before the replay: Basic Settings gives channel IDs only to the static channels attached by then.
         let channels = self.attach_channels(&mut acceptor).await;
 
