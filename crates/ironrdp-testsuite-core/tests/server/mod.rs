@@ -24,6 +24,7 @@ mod remotefx_codec_choice;
 mod remotefx_entropy_coder;
 mod remotefx_operating_mode;
 mod remotefx_surface_command;
+mod replay;
 mod session_startup;
 
 use ironrdp_core::{ReadCursor, decode_cursor};
