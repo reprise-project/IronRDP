@@ -554,7 +554,9 @@ pub struct AcceptorResult {
     /// number of outputs use it to present as many as the client has.
     ///
     /// The acceptor announces one monitor spanning the desktop unless
-    /// [`Acceptor::set_honor_client_monitor_layout`] is enabled.
+    /// [`Acceptor::set_honor_client_monitor_layout`] is enabled and these
+    /// monitors form a valid layout spanning the offered desktop. They are
+    /// kept as sent either way.
     pub client_monitors: Vec<gcc::Monitor>,
     /// The desktop size the client asked for in its GCC Client Core Data ([Client Core Data (TS_UD_CS_CORE),
     /// section 2.2.1.3.2], `desktopWidth` and `desktopHeight`), as sent and neither clamped nor checked against the
@@ -769,8 +771,9 @@ impl Acceptor {
     /// Enable this before the GCC exchange only if the display implements the requested topology.
     /// By default, or without [Client Monitor Data], the acceptor announces one primary monitor.
     /// A layout must have one primary at the origin, no overlaps, and a neighbor for each additional monitor.
-    /// Its bounding rectangle must match the negotiated desktop (200 to 8192 pixels per dimension).
-    /// The acceptor rejects the connection if any check fails.
+    /// Its bounding rectangle must match the desktop offered in the Demand Active PDU (200 to 8192 pixels per
+    /// dimension).
+    /// A layout that fails a check is not announced: the acceptor announces one primary monitor instead.
     /// Reactivation omits the optional PDU because the display may have changed since the GCC exchange.
     ///
     /// [Client Monitor Data]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
@@ -1749,9 +1752,6 @@ impl Sequence for Acceptor {
                 }
 
                 if let Some(data) = gcc_blocks.monitor {
-                    if self.honor_client_monitor_layout {
-                        validate_monitor_layout(self.desktop_size, &data.monitors)?;
-                    }
                     self.client_monitors = data.monitors;
                 }
                 self.client_monitors_ex = validate_monitors_ex(&self.client_monitors, gcc_blocks.monitor_extended);
@@ -2127,7 +2127,34 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::MonitorLayoutSend { channels } => {
-                let monitors = if self.honor_client_monitor_layout && !self.client_monitors.is_empty() {
+                // Checked here, not at the GCC exchange: the offered desktop is final only once the Demand Active
+                // PDU is out.
+                let honored = self.honor_client_monitor_layout
+                    && !self.client_monitors.is_empty()
+                    && validate_monitor_layout(self.desktop_size, &self.client_monitors)
+                        .inspect_err(|error| {
+                            let monitors = &self.client_monitors;
+                            let desktop_size = self.desktop_size;
+                            // One monitor other than the offered desktop is a client the server sized differently,
+                            // e.g. a viewer joining a running session.
+                            if monitors.len() == 1 {
+                                debug!(
+                                    %error,
+                                    ?monitors,
+                                    ?desktop_size,
+                                    "Client monitor differs from the offered desktop; announcing one primary monitor"
+                                );
+                            } else {
+                                warn!(
+                                    %error,
+                                    ?monitors,
+                                    ?desktop_size,
+                                    "Client monitor layout not announced; announcing one primary monitor"
+                                );
+                            }
+                        })
+                        .is_ok();
+                let monitors = if honored {
                     self.client_monitors.clone()
                 } else {
                     vec![gcc::Monitor {

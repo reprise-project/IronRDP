@@ -378,7 +378,7 @@ impl RdpServerBuilder<BuilderDone> {
 
     /// Announce the client's monitor layout instead of one primary monitor on initial activation.
     /// Enable this only if the display implements the topology in [`ConnectionInfo::client_monitors`].
-    /// A supplied layout must be valid and match the negotiated desktop size, or the connection fails.
+    /// A supplied layout must be valid and match the offered desktop size, or the server announces one monitor.
     /// That size includes any limit set by [`Self::with_honor_client_desktop_size`].
     /// Without a layout the server still announces one monitor.
     ///
