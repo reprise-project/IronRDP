@@ -3565,36 +3565,40 @@ fn monitor_layout_is_not_replayed_on_reactivation() {
 #[case::too_narrow(|m: &mut Vec<Monitor>| m[0].left = -799)]
 // oracle: mutant subtracting signed i32 monitor edges without widening before computing spans.
 #[case::extreme_coordinate(|m: &mut Vec<Monitor>| m[0].left = i32::MIN)]
-fn monitor_layout_rejects_invalid_geometry(#[case] change: fn(&mut Vec<Monitor>)) {
+fn monitor_layout_falls_back_for_invalid_geometry(#[case] change: fn(&mut Vec<Monitor>)) {
     let mut monitors = dual_monitors();
     change(&mut monitors);
-    assert_layout_rejected(monitors, DESKTOP_SIZE);
+    assert_eq!(announced_with_maximum(monitors, DESKTOP_SIZE), [one_primary()]);
 }
 
 // oracle: mutant validating the monitors against the client's request before applying the operator ceiling.
 #[test]
 fn monitor_layout_cannot_exceed_the_clamped_desktop() {
-    assert_layout_rejected(
-        dual_monitors(),
-        DesktopSize {
-            width: 1600,
-            height: 1080,
-        },
+    let maximum = DesktopSize {
+        width: 1600,
+        height: 1080,
+    };
+    let announced = announced_with_maximum(dual_monitors(), maximum);
+    assert_eq!(
+        announced,
+        [Monitor {
+            left: 0,
+            top: 0,
+            right: 1599,
+            bottom: 1079,
+            flags: MonitorFlags::PRIMARY,
+        }]
     );
 }
 
-fn assert_layout_rejected(monitors: Vec<Monitor>, maximum: DesktopSize) {
+/// The monitors a layout-honoring acceptor announces for `monitors` with the client's desktop size capped at
+/// `maximum`.
+fn announced_with_maximum(monitors: Vec<Monitor>, maximum: DesktopSize) -> Vec<Monitor> {
     let mut acceptor = tls_acceptor();
     acceptor.set_honor_client_desktop_size(Some(maximum));
     acceptor.set_honor_client_monitor_layout(true);
-    connection_confirm_flags(&mut acceptor);
-    acceptor.mark_security_upgrade_as_done();
-    let mut blocks = client_blocks_with_monitors(Some(monitors));
-    blocks.core.desktop_width = DESKTOP_SIZE.width;
-    blocks.core.desktop_height = DESKTOP_SIZE.height;
-    let mut request = WriteBuf::new();
-    encode_x224_packet(&ConnectInitial::with_gcc_blocks(blocks).unwrap(), &mut request).unwrap();
-    acceptor.step(request.filled(), None, &mut WriteBuf::new()).unwrap_err();
+    let (_, _, announced) = advertised_monitors(&mut acceptor, Some(monitors));
+    announced
 }
 
 async fn accept_spnego_credssp(

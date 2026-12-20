@@ -769,8 +769,9 @@ impl Acceptor {
     /// Enable this before the GCC exchange only if the display implements the requested topology.
     /// By default, or without [Client Monitor Data], the acceptor announces one primary monitor.
     /// A layout must have one primary at the origin, no overlaps, and a neighbor for each additional monitor.
-    /// Its bounding rectangle must match the negotiated desktop (200 to 8192 pixels per dimension).
-    /// The acceptor rejects the connection if any check fails.
+    /// Its bounding rectangle must match the desktop offered in the Demand Active PDU (200 to 8192 pixels per
+    /// dimension).
+    /// A layout that fails a check is not announced: the acceptor announces one primary monitor instead.
     /// Reactivation omits the optional PDU because the display may have changed since the GCC exchange.
     ///
     /// [Client Monitor Data]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
@@ -1749,9 +1750,6 @@ impl Sequence for Acceptor {
                 }
 
                 if let Some(data) = gcc_blocks.monitor {
-                    if self.honor_client_monitor_layout {
-                        validate_monitor_layout(self.desktop_size, &data.monitors)?;
-                    }
                     self.client_monitors = data.monitors;
                 }
                 self.client_monitors_ex = validate_monitors_ex(&self.client_monitors, gcc_blocks.monitor_extended);
@@ -2127,7 +2125,21 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::MonitorLayoutSend { channels } => {
-                let monitors = if self.honor_client_monitor_layout && !self.client_monitors.is_empty() {
+                // Checked here, not at the GCC exchange: the offered desktop is final only once the Demand Active
+                // PDU is out.
+                let honored = self.honor_client_monitor_layout
+                    && !self.client_monitors.is_empty()
+                    && validate_monitor_layout(self.desktop_size, &self.client_monitors)
+                        .inspect_err(|error| {
+                            warn!(
+                                %error,
+                                monitors = ?self.client_monitors,
+                                desktop_size = ?self.desktop_size,
+                                "Client monitor layout not announced; announcing one primary monitor"
+                            );
+                        })
+                        .is_ok();
+                let monitors = if honored {
                     self.client_monitors.clone()
                 } else {
                     vec![gcc::Monitor {
