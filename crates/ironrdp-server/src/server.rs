@@ -307,7 +307,8 @@ pub struct ConnectionInfo {
     /// verified, in place of its credentials.
     pub auto_reconnect: bool,
     /// See [`ironrdp_acceptor::AcceptorResult::client_monitors`].
-    /// The server announces this layout only when `with_honor_client_monitor_layout` is enabled on [`RdpServer::builder`].
+    /// The server announces this layout only when `with_honor_client_monitor_layout` is enabled on [`RdpServer::builder`]
+    /// and the monitors form a valid layout spanning the offered desktop.
     pub client_monitors: Vec<ironrdp_pdu::gcc::Monitor>,
     /// See [`ironrdp_acceptor::AcceptorResult::client_desktop_size`].
     /// It doesn't size the session, which [`RdpServerDisplay`] does, along with

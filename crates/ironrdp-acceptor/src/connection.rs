@@ -555,7 +555,9 @@ pub struct AcceptorResult {
     /// number of outputs use it to present as many as the client has.
     ///
     /// The acceptor announces one monitor spanning the desktop unless
-    /// [`Acceptor::set_honor_client_monitor_layout`] is enabled.
+    /// [`Acceptor::set_honor_client_monitor_layout`] is enabled and these
+    /// monitors form a valid layout spanning the offered desktop. They are
+    /// kept as sent either way.
     pub client_monitors: Vec<gcc::Monitor>,
     /// The desktop size the client asked for in its GCC Client Core Data ([Client Core Data (TS_UD_CS_CORE),
     /// section 2.2.1.3.2], `desktopWidth` and `desktopHeight`), as sent and neither clamped nor checked against the
