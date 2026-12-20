@@ -2175,12 +2175,25 @@ impl Sequence for Acceptor {
                     && !self.client_monitors.is_empty()
                     && validate_monitor_layout(self.desktop_size, &self.client_monitors)
                         .inspect_err(|error| {
-                            warn!(
-                                %error,
-                                monitors = ?self.client_monitors,
-                                desktop_size = ?self.desktop_size,
-                                "Client monitor layout not announced; announcing one primary monitor"
-                            );
+                            let monitors = &self.client_monitors;
+                            let desktop_size = self.desktop_size;
+                            // One monitor other than the offered desktop is a client the server sized differently,
+                            // e.g. a viewer joining a running session.
+                            if monitors.len() == 1 {
+                                debug!(
+                                    %error,
+                                    ?monitors,
+                                    ?desktop_size,
+                                    "Client monitor differs from the offered desktop; announcing one primary monitor"
+                                );
+                            } else {
+                                warn!(
+                                    %error,
+                                    ?monitors,
+                                    ?desktop_size,
+                                    "Client monitor layout not announced; announcing one primary monitor"
+                                );
+                            }
                         })
                         .is_ok();
                 let monitors = if honored {
