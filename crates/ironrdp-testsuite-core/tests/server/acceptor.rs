@@ -3759,12 +3759,22 @@ fn monitor_layout_accepts_corner_adjacent_monitors() {
     assert_eq!(monitors, corner_adjacent);
 }
 
+fn gapped_monitors() -> Vec<Monitor> {
+    let mut monitors = dual_monitors();
+    monitors[0].right = -2;
+    monitors
+}
+
 // oracle: mutant a reactivation replays the GCC layout after a live layout change, or replaces it with one primary.
-#[test]
-fn monitor_layout_is_not_replayed_on_reactivation() {
+// oracle: mutant a reactivation after the one-primary fallback announces the fallback again.
+#[rstest::rstest]
+#[case::honored(dual_monitors(), dual_monitors())]
+#[case::fallback(gapped_monitors(), vec![one_primary()])]
+fn monitor_layout_is_not_replayed_on_reactivation(#[case] client: Vec<Monitor>, #[case] announced: Vec<Monitor>) {
     let mut acceptor = tls_acceptor();
     acceptor.set_honor_client_monitor_layout(true);
-    let (user, io, _) = advertised_monitors(&mut acceptor, Some(dual_monitors()));
+    let (user, io, first) = advertised_monitors(&mut acceptor, Some(client.clone()));
+    assert_eq!(first, announced);
     complete_activation(&mut acceptor, user, io);
     let mut reactivation = Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).unwrap();
 
@@ -3778,7 +3788,7 @@ fn monitor_layout_is_not_replayed_on_reactivation() {
 
     complete_activation(&mut reactivation, user, io);
     let result = reactivation.get_result().expect("a connected acceptor has a result");
-    assert_eq!(result.client_monitors, dual_monitors());
+    assert_eq!(result.client_monitors, client);
 }
 
 #[rstest::rstest]
