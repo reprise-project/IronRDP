@@ -837,6 +837,7 @@ impl Acceptor {
     }
 
     /// Checks CredSSP against `users` in place of the accepted credentials, and drops them when it ends.
+    /// A connection without CredSSP drops them at the Client Info PDU.
     /// Passwords may be `$NTLM$:<hex>`.
     /// Bare NTLM ignores the client's domain; SPNEGO needs an entry with the client's exact user and domain form.
     pub fn set_credssp_users(&mut self, users: Vec<AuthIdentity>) {
@@ -1996,6 +1997,7 @@ impl Sequence for Acceptor {
                 if !protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX) {
                     let creds = client_info.client_info.credentials;
                     let accepted = self.creds.take();
+                    self.credssp_users = None;
 
                     if !self.allow_unverified_credentials
                         && let Some(accepted) = &accepted

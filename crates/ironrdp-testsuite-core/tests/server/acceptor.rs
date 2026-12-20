@@ -2834,15 +2834,18 @@ async fn credssp_drops_the_credential_list_when_it_ends(
     assert!(!acceptor.__test_holds_credential_list());
 }
 
-/// Without CredSSP, the acceptor drops the credential list once it has checked the Client Info credentials.
-// oracle: mutant keeping the list for the acceptor's lifetime, or dropping it only after a successful logon
+/// Without CredSSP, the acceptor drops the credential list and the CredSSP user list once it has checked the Client
+/// Info credentials.
+// oracle: mutant keeping a list for the acceptor's lifetime, or dropping it only after a successful logon
 #[rstest::rstest]
 #[case::accepted("bob", "hunter2", true)]
 #[case::refused("bob", "secret", false)]
-fn client_info_check_drops_the_credential_list(#[case] username: &str, #[case] password: &str, #[case] accepted: bool) {
+fn client_info_check_drops_both_lists(#[case] username: &str, #[case] password: &str, #[case] accepted: bool) {
     let mut acceptor = Acceptor::new(SecurityProtocol::SSL, DESKTOP_SIZE, Vec::new(), None);
     acceptor.set_credential_list(two_accounts());
+    acceptor.set_credssp_users(credssp_users());
     assert!(acceptor.__test_holds_credential_list());
+    assert!(acceptor.__test_holds_credssp_users());
 
     let result = client_info_logon_on(
         &mut acceptor,
@@ -2855,6 +2858,7 @@ fn client_info_check_drops_the_credential_list(#[case] username: &str, #[case] p
 
     assert_eq!(result.is_ok(), accepted, "{result:?}");
     assert!(!acceptor.__test_holds_credential_list());
+    assert!(!acceptor.__test_holds_credssp_users());
 }
 
 /// Which framing a hand-driven CredSSP client puts its NTLM messages in.
