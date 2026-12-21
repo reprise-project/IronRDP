@@ -3791,12 +3791,12 @@ fn monitor_layout_is_not_replayed_on_reactivation(#[case] client: Vec<Monitor>, 
     assert_eq!(result.client_monitors, client);
 }
 
-/// Splits the left monitor into a 650 px one and a 150 px one at its left, keeping the bounding box.
-fn narrow_left_monitor(monitors: &mut Vec<Monitor>) {
-    monitors[0].left = -650;
+/// Splits the 800 px left monitor into a `W` px one at its left and the rest, keeping the bounding box.
+fn narrow_left_monitor<const W: i32>(monitors: &mut Vec<Monitor>) {
+    monitors[0].left = -800 + W;
     monitors.push(Monitor {
         left: -800,
-        right: -651,
+        right: -801 + W,
         ..monitors[0]
     });
 }
@@ -3818,8 +3818,12 @@ fn narrow_left_monitor(monitors: &mut Vec<Monitor>) {
 #[case::inverted(|m: &mut Vec<Monitor>| m[0].bottom = -121)]
 // oracle: spec MS-RDPEDISP §2.2.2.2.1 (a monitor height MUST be at least 200 pixels).
 #[case::short_monitor(|m: &mut Vec<Monitor>| m[0].bottom = 29)]
+// oracle: mutant lowering the monitor height floor below 200 pixels.
+#[case::monitor_199_high(|m: &mut Vec<Monitor>| m[0].bottom = 78)]
 // oracle: spec MS-RDPEDISP §2.2.2.2.1 (a monitor width MUST be at least 200 pixels).
-#[case::narrow_monitor(narrow_left_monitor)]
+#[case::narrow_monitor(narrow_left_monitor::<150>)]
+// oracle: mutant lowering the monitor width floor below 200 pixels.
+#[case::monitor_199_wide(narrow_left_monitor::<199>)]
 // oracle: mutant announcing monitors whose inclusive bounding height exceeds the negotiated desktop.
 #[case::too_tall(|m: &mut Vec<Monitor>| m[0].top = -121)]
 // oracle: mutant announcing monitors whose inclusive bounding width falls short of the negotiated desktop.

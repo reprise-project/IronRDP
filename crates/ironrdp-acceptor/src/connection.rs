@@ -262,6 +262,13 @@ impl MultitransportSecurityRng for OsMultitransportSecurityRng {
 const MIN_DESKTOP_DIM: u16 = 200;
 const MAX_DESKTOP_DIM: u16 = 8192;
 
+/// Minimum and maximum side of a monitor in a client's layout: what live Display Control can give
+/// a monitor, per [MS-RDPEDISP 2.2.2.2.1] "DISPLAYCONTROL_MONITOR_LAYOUT".
+///
+/// [MS-RDPEDISP 2.2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/ea2de591-9203-42cd-9908-be7a55237d1c
+const MIN_MONITOR_DIM: i64 = 200;
+const MAX_MONITOR_DIM: i64 = 8192;
+
 /// Returns the client-requested desktop size if both dimensions are within the
 /// protocol-legal range, otherwise `None`.
 fn validate_desktop_size(width: u16, height: u16) -> Option<DesktopSize> {
@@ -295,7 +302,7 @@ fn validate_monitor_layout(desktop: DesktopSize, monitors: &[gcc::Monitor]) -> C
             return Err(general_err!("inverted monitor rectangle"));
         }
         let side = |start: i32, end: i32| i64::from(end) - i64::from(start) + 1;
-        let sides = i64::from(MIN_DESKTOP_DIM)..=i64::from(MAX_DESKTOP_DIM);
+        let sides = MIN_MONITOR_DIM..=MAX_MONITOR_DIM;
         if !sides.contains(&side(monitor.left, monitor.right)) || !sides.contains(&side(monitor.top, monitor.bottom)) {
             return Err(general_err!("monitor side outside 200 to 8192 pixels"));
         }
