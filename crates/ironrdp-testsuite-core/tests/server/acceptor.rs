@@ -3742,7 +3742,7 @@ fn monitor_layout_accepts_corner_adjacent_monitors() {
     let corner_adjacent = vec![
         Monitor {
             left: -800,
-            top: -120,
+            top: -200,
             right: -1,
             bottom: -1,
             flags: MonitorFlags::empty(),
@@ -3751,7 +3751,7 @@ fn monitor_layout_accepts_corner_adjacent_monitors() {
             left: 0,
             top: 0,
             right: 1119,
-            bottom: 959,
+            bottom: 879,
             flags: MonitorFlags::PRIMARY,
         },
     ];
@@ -3791,6 +3791,16 @@ fn monitor_layout_is_not_replayed_on_reactivation(#[case] client: Vec<Monitor>, 
     assert_eq!(result.client_monitors, client);
 }
 
+/// Splits the left monitor into a 650 px one and a 150 px one at its left, keeping the bounding box.
+fn narrow_left_monitor(monitors: &mut Vec<Monitor>) {
+    monitors[0].left = -650;
+    monitors.push(Monitor {
+        left: -800,
+        right: -651,
+        ..monitors[0]
+    });
+}
+
 #[rstest::rstest]
 // oracle: spec MS-RDPBCGR §2.2.1.3.6 (the minimum virtual desktop is 200 x 200 pixels).
 #[case::empty(Vec::clear)]
@@ -3806,6 +3816,10 @@ fn monitor_layout_is_not_replayed_on_reactivation(#[case] client: Vec<Monitor>, 
 #[case::gap(|m: &mut Vec<Monitor>| m[0].right = -2)]
 // oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (inclusive edges require right >= left and bottom >= top).
 #[case::inverted(|m: &mut Vec<Monitor>| m[0].bottom = -121)]
+// oracle: spec MS-RDPEDISP §2.2.2.2.1 (a monitor height MUST be at least 200 pixels).
+#[case::short_monitor(|m: &mut Vec<Monitor>| m[0].bottom = 29)]
+// oracle: spec MS-RDPEDISP §2.2.2.2.1 (a monitor width MUST be at least 200 pixels).
+#[case::narrow_monitor(narrow_left_monitor)]
 // oracle: mutant announcing monitors whose inclusive bounding height exceeds the negotiated desktop.
 #[case::too_tall(|m: &mut Vec<Monitor>| m[0].top = -121)]
 // oracle: mutant announcing monitors whose inclusive bounding width falls short of the negotiated desktop.

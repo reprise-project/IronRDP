@@ -276,10 +276,12 @@ fn validate_desktop_size(width: u16, height: u16) -> Option<DesktopSize> {
 ///
 /// Requires one primary monitor at `(0, 0)` with non-inverted inclusive edges per [MS-RDPBCGR 2.2.1.3.6] "Client Monitor Data (TS_UD_CS_MONITOR)" (and 2.2.1.3.6.1 "Monitor Definition (TS_MONITOR_DEF)").
 /// Applies the non-overlap and point-or-edge adjacency rules from [MS-RDPEDISP 3.1.5.2] "Processing DISPLAYCONTROL_MONITOR_LAYOUT_PDU".
+/// Rejects a monitor whose side live Display Control could not give it, outside 200 to 8192 pixels per [MS-RDPEDISP 2.2.2.2.1] "DISPLAYCONTROL_MONITOR_LAYOUT".
 /// Rejects layouts whose inclusive bounding rectangle differs from `desktop` or falls outside supported desktop bounds.
 ///
 /// [MS-RDPBCGR 2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
 /// [MS-RDPEDISP 3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/32525e02-fc5c-4b82-ae87-88a458444902
+/// [MS-RDPEDISP 2.2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/ea2de591-9203-42cd-9908-be7a55237d1c
 fn validate_monitor_layout(desktop: DesktopSize, monitors: &[gcc::Monitor]) -> ConnectorResult<()> {
     let mut primaries = monitors.iter().filter(|m| m.flags.contains(gcc::MonitorFlags::PRIMARY));
     if !matches!(primaries.next(), Some(m) if (m.left, m.top) == (0, 0)) || primaries.next().is_some() {
@@ -291,6 +293,11 @@ fn validate_monitor_layout(desktop: DesktopSize, monitors: &[gcc::Monitor]) -> C
     for (index, monitor) in monitors.iter().enumerate() {
         if monitor.right < monitor.left || monitor.bottom < monitor.top {
             return Err(general_err!("inverted monitor rectangle"));
+        }
+        let side = |start: i32, end: i32| i64::from(end) - i64::from(start) + 1;
+        let sides = i64::from(MIN_DESKTOP_DIM)..=i64::from(MAX_DESKTOP_DIM);
+        if !sides.contains(&side(monitor.left, monitor.right)) || !sides.contains(&side(monitor.top, monitor.bottom)) {
+            return Err(general_err!("monitor side outside 200 to 8192 pixels"));
         }
         left = left.min(monitor.left);
         top = top.min(monitor.top);
@@ -772,7 +779,8 @@ impl Acceptor {
     /// Announce the client's monitor layout to clients that support the Monitor Layout PDU.
     /// Enable this before the GCC exchange only if the display implements the requested topology.
     /// By default, or without [Client Monitor Data], the acceptor announces one primary monitor.
-    /// A layout must have one primary at the origin, no overlaps, and a neighbor for each additional monitor.
+    /// A layout must have one primary at the origin, no overlaps, a neighbor for each additional monitor, and
+    /// 200 to 8192 pixels on each monitor side.
     /// Its bounding rectangle must match the desktop offered in the Demand Active PDU (200 to 8192 pixels per
     /// dimension).
     /// A layout that fails a check is not announced: the acceptor announces one primary monitor instead.
