@@ -304,7 +304,10 @@ fn validate_monitor_layout(desktop: DesktopSize, monitors: &[gcc::Monitor]) -> C
         let side = |start: i32, end: i32| i64::from(end) - i64::from(start) + 1;
         let sides = MIN_MONITOR_DIM..=MAX_MONITOR_DIM;
         if !sides.contains(&side(monitor.left, monitor.right)) || !sides.contains(&side(monitor.top, monitor.bottom)) {
-            return Err(general_err!("monitor side outside 200 to 8192 pixels"));
+            return Err(reason_err!(
+                "monitor layout",
+                "monitor side outside {MIN_MONITOR_DIM} to {MAX_MONITOR_DIM} pixels"
+            ));
         }
         left = left.min(monitor.left);
         top = top.min(monitor.top);
