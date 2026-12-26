@@ -22,7 +22,7 @@ path = "tests/tls_provider.rs"
 required-features = ["helper"]
 
 [features]
-default = ["rayon", "qoi", "qoiz", "rustls-aws-lc-rs"]
+default = ["rayon", "qoi", "qoiz", "rustls-aws-lc-rs", "network-client"]
 # The crypto provider this crate asks tokio-rustls for, named as in `ironrdp-tls`.
 # `rustls-aws-lc-rs` is enabled by default, matching tokio-rustls' own default.
 # Disable default features and enable `rustls-ring` to avoid pulling `aws-lc-rs` in.
@@ -34,6 +34,8 @@ rustls-aws-lc-rs = ["tokio-rustls/aws_lc_rs"]
 rustls-ring = ["tokio-rustls/ring"]
 helper = ["dep:x509-cert", "dep:rustls-pemfile"]
 rayon = ["dep:rayon"]
+# The HTTP client through which CredSSP reaches a KDC. A server that only checks NTLM needs none.
+network-client = ["ironrdp-tokio/reqwest"]
 qoi = ["dep:qoicoubeh", "ironrdp-pdu/qoi"]
 qoiz = ["dep:zstd-safe", "qoi", "ironrdp-pdu/qoiz"]
 egfx = ["dep:ironrdp-egfx"]
@@ -68,7 +70,7 @@ ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.10.0" } # public
 ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.12.0" } # public
 ironrdp-echo = { path = "../ironrdp-echo", version = "0.7.0" } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.11.0" } # public
-ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.14.0", features = ["reqwest"] }
+ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.14.0" }
 ironrdp-acceptor = { path = "../ironrdp-acceptor", version = "0.14.0" } # public
 ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.12.0" } # public
 ironrdp-rdpdr = { path = "../ironrdp-rdpdr", version = "0.10.0" } # public
