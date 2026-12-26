@@ -2761,6 +2761,26 @@ impl ConnectionIteration {
     }
 }
 
+#[cfg(feature = "network-client")]
+type CredsspNetworkClient = ironrdp_tokio::reqwest::ReqwestNetworkClient;
+
+/// Refuses each request to a KDC. NTLM sends none.
+#[cfg(not(feature = "network-client"))]
+#[derive(Default)]
+struct CredsspNetworkClient;
+
+#[cfg(not(feature = "network-client"))]
+impl ironrdp_tokio::NetworkClient for CredsspNetworkClient {
+    async fn send(
+        &mut self,
+        _: &ironrdp_connector::sspi::generator::NetworkRequest,
+    ) -> ironrdp_connector::ConnectorResult<Vec<u8>> {
+        Err(ironrdp_connector::general_err!(
+            "a KDC request needs the `network-client` feature"
+        ))
+    }
+}
+
 /// Advance a stream that is now past the security upgrade: mark the acceptor
 /// accordingly and, under [`RdpServerSecurity::Hybrid`], run the CredSSP
 /// exchange.
@@ -2794,7 +2814,7 @@ where
         let result = ironrdp_acceptor::accept_credssp_with(
             framed,
             acceptor,
-            &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+            &mut CredsspNetworkClient::default(),
             client_name.into(),
             pub_key.clone(),
             None,
